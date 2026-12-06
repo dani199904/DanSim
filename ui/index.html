@@ -97,8 +97,9 @@
         </div>
         <div class="row">
           <select id="backendSelectPy" style="flex:1;">
-            <option value="auto">Backend: Auto (Metal/CPU)</option>
+            <option value="auto">Backend: Auto (Metal/CUDA/CPU)</option>
             <option value="metal">Backend: Apple Metal</option>
+            <option value="cuda">Backend: NVIDIA CUDA (PyTorch)</option>
             <option value="cpu">Backend: Universal CPU</option>
           </select>
         </div>
@@ -108,8 +109,9 @@
       <div id="jsonControls" class="row hidden">
         <select id="exampleSelect" style="flex:1;"></select>
         <select id="backendSelectJson">
-          <option value="auto">Auto (Metal/CPU)</option>
+          <option value="auto">Auto (Metal/CUDA/CPU)</option>
           <option value="metal">Apple Metal</option>
+          <option value="cuda">NVIDIA CUDA (PyTorch)</option>
           <option value="cpu">Universal CPU</option>
         </select>
       </div>
@@ -156,6 +158,42 @@
   </div>
 
   <script>
+
+    // Populate backend dropdowns based on host OS (macOS: Metal/CPU, Linux/Windows: CUDA/CPU)
+    (function initPlatformBackends() {
+      const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+      const pySel = document.getElementById('backendSelectPy');
+      const jsonSel = document.getElementById('backendSelectJson');
+      const pyOpts = isMac
+        ? [
+            ['auto', 'Backend: Auto (Metal/CPU)'],
+            ['metal', 'Backend: Apple Metal'],
+            ['cpu', 'Backend: Universal CPU']
+          ]
+        : [
+            ['auto', 'Backend: Auto (CUDA/CPU)'],
+            ['cuda', 'Backend: NVIDIA CUDA (PyTorch)'],
+            ['cpu', 'Backend: Universal CPU']
+          ];
+      const jsonOpts = isMac
+        ? [
+            ['auto', 'Auto (Metal/CPU)'],
+            ['metal', 'Apple Metal'],
+            ['cpu', 'Universal CPU']
+          ]
+        : [
+            ['auto', 'Auto (CUDA/CPU)'],
+            ['cuda', 'NVIDIA CUDA (PyTorch)'],
+            ['cpu', 'Universal CPU']
+          ];
+      if (pySel) {
+        pySel.innerHTML = pyOpts.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
+      }
+      if (jsonSel) {
+        jsonSel.innerHTML = jsonOpts.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
+      }
+    })();
+
     let currentMode = 'python';
 
     const DEFAULT_PY = `import torch

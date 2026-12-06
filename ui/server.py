@@ -23,6 +23,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 UI_DIR = Path(__file__).resolve().parent
 EXAMPLES_DIR = ROOT_DIR / "examples"
 BRIDGE_SCRIPT = ROOT_DIR / "python" / "dansim_bridge.py"
+CUDA_ENGINE_SCRIPT = ROOT_DIR / "python" / "cuda_engine.py"
 CONFIG_PATH = Path.home() / ".dansim_config.json"
 
 _ENV_CACHE = {
@@ -278,19 +279,53 @@ class DanSimHandler(BaseHTTPRequestHandler):
 
     def _run_dansim_on_json(self, graph_json: str, backend: str):
         bin_path = find_dansim_binary()
+        env = get_selected_env_info()
+        is_mac = (sys.platform == "darwin")
+        if is_mac and backend == "cuda":
+            return None, "NVIDIA CUDA is not supported on macOS. Use Apple Metal or CPU.", 400
+        if not is_mac and backend == "metal":
+            return None, "Apple Metal is only supported on macOS. Use NVIDIA CUDA or CPU.", 400
+        use_cuda = (not is_mac) and ((backend == "cuda") or (backend == "auto" and env.get("accelerator") == "CUDA"))
+        cpp_backend = "cpu" if use_cuda else backend
+
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as tmp:
             tmp.write(graph_json)
             tmp_path = tmp.name
+        base_tmp = None
         try:
-            cmd = [bin_path, f"--backend={backend}", "--json", tmp_path]
+            cmd = [bin_path, f"--backend={cpp_backend}", "--json", tmp_path]
             creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=creationflags)
             if proc.returncode != 0:
                 return None, (proc.stderr.strip() or "DanSim execution failed"), 400
-            return json.loads(proc.stdout), None, 200
+            base_res = json.loads(proc.stdout)
+
+            if not use_cuda:
+                return base_res, None, 200
+
+            py_exec = env.get("path", "")
+            if not py_exec or not os.path.isfile(py_exec) or not env.get("pytorch_available"):
+                return None, "NVIDIA CUDA backend requires a selected Python environment with PyTorch CUDA installed.", 400
+
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as bf:
+                json.dump(base_res, bf)
+                base_tmp = bf.name
+
+            cuda_cmd = [
+                py_exec, str(CUDA_ENGINE_SCRIPT),
+                "--graph-json", tmp_path,
+                "--base-json", base_tmp,
+                "--device", "cuda",
+            ]
+            cproc = subprocess.run(cuda_cmd, capture_output=True, text=True, timeout=60, creationflags=creationflags)
+            if cproc.returncode != 0:
+                return None, (cproc.stderr.strip() or "PyTorch CUDA execution failed"), 400
+            return json.loads(cproc.stdout), None, 200
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
+            if base_tmp and os.path.exists(base_tmp):
+                os.remove(base_tmp)
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
