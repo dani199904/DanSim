@@ -249,14 +249,17 @@ DiagnosticSummary MLXEngine::run_diagnostics(ComputeGraph& graph, int seed) {
             return mx::mean(mx::square(last_out));
         };
 
-        auto [val, grads] = mx::value_and_grad(loss_fn)(weights);
+        std::vector<int> argnums;
+        argnums.reserve(weights.size());
+        for (size_t i = 0; i < weights.size(); ++i) argnums.push_back(static_cast<int>(i));
+        auto [val, grads] = mx::value_and_grad(loss_fn, argnums)(weights);
         mx::eval(val);
         for (auto& g : grads) mx::eval(g);
 
         float total_g2 = 0.0f;
         for (auto& node : graph.nodes) {
             auto it = weight_idx.find(node.id);
-            if (it != weight_idx.end()) {
+            if (it != weight_idx.end() && it->second < grads.size()) {
                 auto g_norm = mx::sqrt(mx::sum(mx::square(grads[it->second])));
                 mx::eval(g_norm);
                 node.diag.grad_norm = g_norm.item<float>();
