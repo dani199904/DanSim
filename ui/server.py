@@ -294,6 +294,12 @@ class DanSimHandler(BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(length).decode("utf-8"))
         backend = payload.get("backend", "auto")
 
+        if self.path == "/api/shutdown":
+            self._send_json({"ok": True, "message": "Stopping DanSim Studio..."})
+            import threading
+            threading.Thread(target=lambda: (self.server.shutdown(), os._exit(0)), daemon=True).start()
+            return
+
         if self.path == "/api/set_env":
             py_path = payload.get("python_path", "").strip()
             if not py_path or not os.path.isfile(py_path):

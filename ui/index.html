@@ -61,7 +61,10 @@
       <h1>DanSim Studio</h1>
       <span>by Danson Marketing — Training-Free Neural Architecture Simulator &amp; Debugger (PyTorch + Apple Metal + CPU)</span>
     </div>
-    <div id="backendTag" style="font-size:12px; color:var(--ok);">Ready</div>
+    <div class="row" style="gap:10px;">
+      <div id="backendTag" style="font-size:12px; color:var(--ok);">Ready</div>
+      <button type="button" onclick="quitStudio()" style="padding:5px 10px; font-size:12px;">Quit Studio</button>
+    </div>
   </header>
 
   <div class="container">
@@ -445,6 +448,18 @@ class SampleHybridModel(nn.Module):
 
     loadEnvs(false);
     loadExamples();
+
+    async function quitStudio() {
+      try {
+        await fetch('/api/shutdown', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        });
+      } catch (e) {}
+      document.getElementById('backendTag').textContent = 'Server Stopped';
+      document.getElementById('backendTag').style.color = 'var(--warn)';
+    }
   </script>
 </body>
 </html>
