@@ -450,3 +450,48 @@ def diff(
         for p in (p1, p2):
             if os.path.exists(p):
                 os.remove(p)
+
+
+if __name__ == "__main__":
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description="DanSim PyTorch Bridge CLI")
+    parser.add_argument("--probe", action="store_true", help="Probe PyTorch and accelerator availability")
+    parser.add_argument("--trace", action="store_true", help="Trace a PyTorch model file to DanSim IR JSON")
+    parser.add_argument("--code-file", type=str, default="", help="Path to Python file containing nn.Module")
+    parser.add_argument("--input-shape", type=str, default="1,3,224,224", help="Comma-separated input shape")
+    parser.add_argument("--model-class", type=str, default="", help="Optional nn.Module class name")
+    parser.add_argument("--out-json", type=str, default="", help="Output path for DanSim IR JSON")
+    args = parser.parse_args()
+
+    if args.probe:
+        hw = detect_pytorch_hardware()
+        print(json.dumps({
+            "pytorch_available": True,
+            "torch_version": getattr(torch, "__version__", "unknown"),
+            "accelerator": hw["accelerator"],
+            "device_name": hw["device_name"],
+        }))
+        sys.exit(0)
+
+    if args.trace:
+        try:
+            with open(args.code_file, "r", encoding="utf-8") as cf:
+                py_code = cf.read()
+            parts = [p.strip() for p in args.input_shape.replace("[", "").replace("]", "").replace("(", "").replace(")", "").split(",") if p.strip()]
+            dims = tuple(int(p) for p in parts)
+            if not dims:
+                raise ValueError("Input shape cannot be empty.")
+            model, cls_name = load_model_from_python_code(py_code, model_class=args.model_class)
+            ir_payload = export_to_json(model, dims, args.out_json, model_name=cls_name)
+            hw = detect_pytorch_hardware()
+            print(json.dumps({
+                "ok": True,
+                "traced_class": cls_name,
+                "traced_nodes": len(ir_payload["nodes"]),
+                "pytorch_hw": hw["accelerator"],
+            }))
+        except Exception as e:
+            print(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}))
+            sys.exit(1)

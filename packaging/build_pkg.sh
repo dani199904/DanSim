@@ -8,7 +8,7 @@ set -euo pipefail
 #   - /usr/local/bin/dansim-studio  (CLI shortcut to open dashboard)
 #   - /usr/local/share/dansim/      (UI, Python bridge, examples)
 
-VERSION="${DANSIM_VERSION:-0.5.0}"
+VERSION="${DANSIM_VERSION:-0.5.1}"
 ARCH="$(uname -m)"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build_macos"

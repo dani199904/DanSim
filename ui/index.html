@@ -83,6 +83,15 @@
             <input type="text" id="modelClass" placeholder="e.g. SKTLiveV2_5" style="width:100%;" />
           </div>
         </div>
+        <div>
+          <label class="small">Python / Conda Environment (for PyTorch)</label>
+          <div class="row">
+            <select id="envSelect" style="flex:1;" onchange="onEnvChange()">
+              <option value="">Scanning Conda / Python environments...</option>
+            </select>
+            <button type="button" onclick="loadEnvs(true)" title="Rescan environments">↻</button>
+          </div>
+        </div>
         <div class="row">
           <select id="backendSelectPy" style="flex:1;">
             <option value="auto">Backend: Auto (Metal/CPU)</option>
@@ -366,15 +375,75 @@ class SampleHybridModel(nn.Module):
     }
 
 
-    async function loadStatus() {
-      try {
-        const res = await fetch('/api/status');
-        const st = await res.json();
-        const hwLabel = st.pytorch_available ? `PyTorch: ${st.accelerator} (${st.device_name})` : 'Graph JSON Mode (pip install torch for Python)';
-        document.getElementById('backendTag').textContent = `Ready | ${hwLabel}`;
-      } catch (e) {}
+    function updateStatusTag(envInfo) {
+      const tag = document.getElementById('backendTag');
+      if (envInfo && envInfo.pytorch_available) {
+        tag.style.color = 'var(--ok)';
+        tag.textContent = `Ready | ${envInfo.label} • PyTorch ${envInfo.accelerator}`;
+      } else {
+        tag.style.color = 'var(--warn)';
+        tag.textContent = 'Select a Conda/Python env with PyTorch';
+      }
     }
-    loadStatus();
+
+    async function loadEnvs(forceRefresh = false) {
+      const sel = document.getElementById('envSelect');
+      sel.disabled = true;
+      try {
+        const res = await fetch('/api/envs' + (forceRefresh ? '?refresh=1' : ''));
+        const data = await res.json();
+        sel.innerHTML = '';
+        let activeInfo = null;
+        data.envs.forEach(e => {
+          const opt = document.createElement('option');
+          opt.value = e.path;
+          const badge = e.pytorch_available ? `PyTorch ${e.accelerator}` : 'No PyTorch';
+          opt.textContent = `${e.label} [${badge}]`;
+          if (e.path === data.selected) {
+            opt.selected = true;
+            activeInfo = e;
+          }
+          sel.appendChild(opt);
+        });
+        const customOpt = document.createElement('option');
+        customOpt.value = '__custom__';
+        customOpt.textContent = '+ Enter Custom Python Path...';
+        sel.appendChild(customOpt);
+        updateStatusTag(activeInfo);
+      } catch (e) {
+        sel.innerHTML = '<option value="">Failed to scan environments</option>';
+      } finally {
+        sel.disabled = false;
+      }
+    }
+
+    async function onEnvChange() {
+      const sel = document.getElementById('envSelect');
+      let pyPath = sel.value;
+      if (pyPath === '__custom__') {
+        const entered = prompt('Enter full path to Python executable (e.g. /Users/you/miniconda3/envs/ml/bin/python):');
+        if (!entered || !entered.trim()) {
+          await loadEnvs(false);
+          return;
+        }
+        pyPath = entered.trim();
+      }
+      const res = await fetch('/api/set_env', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ python_path: pyPath })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        document.getElementById('errorBox').textContent = data.error || 'Invalid Python path';
+        await loadEnvs(false);
+        return;
+      }
+      document.getElementById('errorBox').textContent = '';
+      await loadEnvs(false);
+    }
+
+    loadEnvs(false);
     loadExamples();
   </script>
 </body>

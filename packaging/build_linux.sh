@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Builds DanSim on Linux (x86_64 / arm64) and packages into .deb and .tar.gz
-VERSION="${DANSIM_VERSION:-0.5.0}"
+VERSION="${DANSIM_VERSION:-0.5.1}"
 ARCH="$(dpkg --print-architecture 2>/dev/null || uname -m)"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build_linux"
