@@ -1,0 +1,14 @@
+{
+  "model_name": "SwinBlock_Healthy_PreLN",
+  "input_shape": [1, 49, 96],
+  "nodes": [
+    { "id": "ln1", "op": "LayerNorm", "inputs": ["input"] },
+    { "id": "w_msa", "op": "WindowAttention", "inputs": ["ln1"], "params": { "num_heads": 3 } },
+    { "id": "res1", "op": "Add", "inputs": ["w_msa", "input"] },
+    { "id": "ln2", "op": "LayerNorm", "inputs": ["res1"] },
+    { "id": "mlp_fc1", "op": "Linear", "inputs": ["ln2"], "params": { "out_features": 384 } },
+    { "id": "mlp_gelu", "op": "GELU", "inputs": ["mlp_fc1"] },
+    { "id": "mlp_fc2", "op": "Linear", "inputs": ["mlp_gelu"], "params": { "out_features": 96 } },
+    { "id": "res2", "op": "Add", "inputs": ["mlp_fc2", "res1"] }
+  ]
+}

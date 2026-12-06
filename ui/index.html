@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DanSim — Neural Architecture Simulator & Explainer</title>
+  <style>
+    :root {
+      --bg: #0f1117; --panel: #161b22; --border: #2a313c;
+      --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
+      --ok: #3fb950; --warn: #d29922; --crit: #f85149;
+    }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); display: flex; flex-direction: column; min-height: 100vh; }
+    header { padding: 14px 24px; background: var(--panel); border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+    header h1 { margin: 0; font-size: 18px; letter-spacing: 0.3px; }
+    header span { color: var(--muted); font-size: 13px; }
+    .container { display: grid; grid-template-columns: 440px 1fr; gap: 16px; padding: 16px; flex: 1; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+    .tab { flex: 1; background: #0d1117; color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; font-size: 13px; font-weight: 600; cursor: pointer; }
+    .tab.active { background: #21262d; color: var(--accent); border-color: var(--accent); }
+    select, button, input[type="text"] { background: #21262d; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 13px; }
+    button { cursor: pointer; }
+    button.primary { background: var(--accent); color: #0d1117; font-weight: 600; border: none; padding: 10px; }
+    button.primary:hover { opacity: 0.9; }
+    button.primary:disabled { opacity: 0.5; cursor: wait; }
+    label.small { font-size: 11px; color: var(--muted); display: block; margin-bottom: 4px; }
+    textarea { width: 100%; flex: 1; min-height: 360px; background: #0d1117; color: #c9d1d9; border: 1px solid var(--border); border-radius: 6px; padding: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; resize: vertical; }
+    .metrics { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
+    .metric-box { background: #0d1117; border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+    .metric-label { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+    .metric-val { font-size: 20px; font-weight: 700; margin-top: 4px; color: var(--accent); }
+    .metric-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    .pill { display: inline-block; font-size: 10px; padding: 2px 6px; border-radius: 99px; font-weight: 600; margin-left: 6px; vertical-align: middle; }
+    .pill.ok { background: rgba(63,185,80,0.16); color: var(--ok); }
+    .pill.warn { background: rgba(210,153,34,0.18); color: var(--warn); }
+    .pill.crit { background: rgba(248,81,73,0.18); color: var(--crit); }
+    .finding { border-left: 4px solid var(--ok); background: #0d1117; padding: 12px 14px; border-radius: 6px; margin-bottom: 10px; }
+    .finding.WARNING { border-left-color: var(--warn); }
+    .finding.CRITICAL { border-left-color: var(--crit); }
+    .finding h4 { margin: 0 0 6px 0; font-size: 14px; }
+    .finding p { margin: 4px 0; font-size: 13px; color: #c9d1d9; line-height: 1.45; }
+    .cascade { margin-top: 6px; font-size: 12px; color: var(--muted); }
+    .cascade code { background: #21262d; padding: 1px 5px; border-radius: 4px; color: #e6edf3; }
+    .badge { font-size: 11px; padding: 2px 6px; border-radius: 4px; font-weight: 600; margin-right: 6px; }
+    .badge.CRITICAL { background: rgba(248,81,73,0.2); color: var(--crit); }
+    .badge.WARNING { background: rgba(210,153,34,0.2); color: var(--warn); }
+    .badge.INFO { background: rgba(63,185,80,0.2); color: var(--ok); }
+    .error { color: var(--crit); font-size: 13px; white-space: pre-wrap; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>DanSim Studio</h1>
+      <span>by Danson Marketing — Training-Free Neural Architecture Simulator &amp; Debugger (PyTorch + Apple Metal + CPU)</span>
+    </div>
+    <div id="backendTag" style="font-size:12px; color:var(--ok);">Ready</div>
+  </header>
+
+  <div class="container">
+    <div class="card">
+      <div class="tabs">
+        <button id="tabPython" class="tab active" onclick="switchMode('python')">Python Code (PyTorch)</button>
+        <button id="tabJson" class="tab" onclick="switchMode('json')">Graph JSON</button>
+      </div>
+
+      <!-- Python Mode Controls -->
+      <div id="pythonControls" style="display:flex; flex-direction:column; gap:8px;">
+        <div class="row">
+          <div style="flex:1;">
+            <label class="small">Input Shape (N, C, H, W or B, Seq, D)</label>
+            <input type="text" id="inputShape" value="1, 3, 224, 224" style="width:100%;" />
+          </div>
+          <div style="flex:1;">
+            <label class="small">Model Class (blank = auto-detect)</label>
+            <input type="text" id="modelClass" placeholder="e.g. SKTLiveV2_5" style="width:100%;" />
+          </div>
+        </div>
+        <div class="row">
+          <select id="backendSelectPy" style="flex:1;">
+            <option value="auto">Backend: Auto (Metal/CPU)</option>
+            <option value="metal">Backend: Apple Metal</option>
+            <option value="cpu">Backend: Universal CPU</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- JSON Mode Controls -->
+      <div id="jsonControls" class="row hidden">
+        <select id="exampleSelect" style="flex:1;"></select>
+        <select id="backendSelectJson">
+          <option value="auto">Auto (Metal/CPU)</option>
+          <option value="metal">Apple Metal</option>
+          <option value="cpu">Universal CPU</option>
+        </select>
+      </div>
+
+      <textarea id="pythonInput" spellcheck="false" placeholder="Paste your PyTorch nn.Module code here..."></textarea>
+      <textarea id="graphInput" class="hidden" spellcheck="false"></textarea>
+
+      <button id="runBtn" class="primary" onclick="runAnalysis()">Run Architecture Simulation</button>
+      <div id="errorBox" class="error"></div>
+    </div>
+
+    <div style="display:flex; flex-direction:column; gap:16px;">
+      <div class="metrics">
+        <div class="metric-box">
+          <div class="metric-label">Health Score</div>
+          <div class="metric-val" id="mHealth">-</div>
+          <div class="metric-sub" id="mVerdict">Run simulation</div>
+        </div>
+        <div class="metric-box"><div class="metric-label">Total Params</div><div class="metric-val" id="mParams">-</div></div>
+        <div class="metric-box"><div class="metric-label">Total FLOPs</div><div class="metric-val" id="mFlops">-</div></div>
+        <div class="metric-box"><div class="metric-label">Peak Act Mem</div><div class="metric-val" id="mMem">-</div></div>
+        <div class="metric-box"><div class="metric-label">Arith Intensity</div><div class="metric-val" id="mAI">-</div></div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin:0; font-size:15px;">Explainable Architecture Diagnosis (Root Causes)</h3>
+        <div id="findingsBox"><span style="color:var(--muted); font-size:13px;">Paste your PyTorch model code or select a JSON example and click Run.</span></div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin:0; font-size:15px;">Layer-by-Layer Signal, Gradient &amp; Attention Telemetry</h3>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Layer</th><th>Params</th><th>FLOPs</th><th>Signal Variance</th><th>Gradient Norm</th><th>Attn Entropy</th><th>Token Similarity</th>
+              </tr>
+            </thead>
+            <tbody id="layersTable"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let currentMode = 'python';
+
+    const DEFAULT_PY = `import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class SampleHybridModel(nn.Module):
+    def __init__(self, dim=128):
+        super().__init__()
+        self.stem = nn.Conv2d(3, dim, kernel_size=16, stride=16)
+        self.bn = nn.BatchNorm2d(dim)
+        self.norm = nn.LayerNorm(dim)
+        layer = nn.TransformerEncoderLayer(d_model=dim, nhead=4, dim_feedforward=512, batch_first=True)
+        self.encoder = nn.TransformerEncoder(layer, num_layers=2)
+        self.head = nn.Linear(dim, 1)
+
+    def forward(self, x):
+        x = F.gelu(self.bn(self.stem(x)))
+        tokens = self.norm(x.flatten(2).transpose(1, 2))
+        out = self.encoder(tokens)
+        return self.head(out[:, 0])
+`;
+    document.getElementById('pythonInput').value = DEFAULT_PY;
+
+    function switchMode(mode) {
+      currentMode = mode;
+      document.getElementById('tabPython').classList.toggle('active', mode === 'python');
+      document.getElementById('tabJson').classList.toggle('active', mode === 'json');
+      document.getElementById('pythonControls').classList.toggle('hidden', mode !== 'python');
+      document.getElementById('pythonInput').classList.toggle('hidden', mode !== 'python');
+      document.getElementById('jsonControls').classList.toggle('hidden', mode !== 'json');
+      document.getElementById('graphInput').classList.toggle('hidden', mode !== 'json');
+      document.getElementById('errorBox').textContent = '';
+    }
+
+    function fmtHuman(val) {
+      if (val === null || val === undefined || isNaN(val)) return 'NaN';
+      const abs = Math.abs(val);
+      if (abs >= 1e9) return (val / 1e9).toFixed(2) + 'B';
+      if (abs >= 1e6) return (val / 1e6).toFixed(2) + 'M';
+      if (abs >= 1e3) return (val / 1e3).toFixed(1) + 'K';
+      if (abs > 0 && abs < 0.001) return '< 0.001';
+      if (abs < 1) return val.toFixed(3);
+      return val.toFixed(2);
+    }
+
+    function fmtCount(val) {
+      if (!val || val === 0) return '<span style="color:var(--muted);">-</span>';
+      if (val >= 1e9) return (val / 1e9).toFixed(2) + 'B';
+      if (val >= 1e6) return (val / 1e6).toFixed(2) + 'M';
+      if (val >= 1e3) return (val / 1e3).toFixed(1) + 'K';
+      return String(Math.round(val));
+    }
+
+    function pill(text, cls) { return `<span class="pill ${cls}">${text}</span>`; }
+    function varCell(v, outElems, isPooled) {
+      if (outElems !== undefined && outElems <= 1) return '<span style="color:var(--muted);">Scalar</span>';
+      if (isPooled) return fmtHuman(v) + pill('Pooled', 'ok');
+      const txt = fmtHuman(v);
+      if (isNaN(v) || v > 10) return txt + pill('Exploding', 'crit');
+      if (v < 0.05) return txt + pill('Vanishing', 'warn');
+      return txt + pill('OK', 'ok');
+    }
+    function gradCell(g) {
+      if (g === null || g === undefined || g < 0) return '<span style="color:var(--muted);">-</span>';
+      const txt = fmtHuman(g);
+      if (g > 50) return txt + pill('Exploding', 'crit');
+      if (g < 1e-4) return txt + pill('Vanishing', 'crit');
+      return txt + pill('OK', 'ok');
+    }
+    function attnCell(ent) {
+      if (ent < 0) return '<span style="color:var(--muted);">-</span>';
+      const pct = Math.round(ent * 100) + '%';
+      if (ent < 0.25) return pct + pill('Collapsed', 'crit');
+      if (ent > 0.98) return pct + pill('Diffuse', 'warn');
+      return pct + pill('Healthy', 'ok');
+    }
+    function cosCell(c) {
+      if (c < 0) return '<span style="color:var(--muted);">-</span>';
+      const pct = Math.round(c * 100) + '%';
+      if (c > 0.85) return pct + pill('Rank Collapse', 'warn');
+      return pct + pill('Diverse', 'ok');
+    }
+    function cleanTextNumbers(str) {
+      return str.replace(/\b\d+\.\d{4,}\b/g, m => fmtHuman(parseFloat(m)));
+    }
+
+    async function loadExamples() {
+      const res = await fetch('/api/examples');
+      const data = await res.json();
+      const sel = document.getElementById('exampleSelect');
+      sel.innerHTML = '';
+      data.examples.forEach(name => {
+        const opt = document.createElement('option');
+        opt.value = name; opt.textContent = name;
+        sel.appendChild(opt);
+      });
+      sel.onchange = () => loadExampleContent(sel.value);
+      if (data.examples.length > 0) {
+        const preferred = data.examples.includes('swin_block_broken.json') ? 'swin_block_broken.json' : data.examples[0];
+        sel.value = preferred;
+        await loadExampleContent(preferred);
+      }
+    }
+
+    async function loadExampleContent(name) {
+      const res = await fetch('/api/example?name=' + encodeURIComponent(name));
+      const data = await res.json();
+      document.getElementById('graphInput').value = data.content || '';
+    }
+
+    async function runAnalysis() {
+      const errBox = document.getElementById('errorBox');
+      const btn = document.getElementById('runBtn');
+      errBox.textContent = '';
+      btn.disabled = true;
+      btn.textContent = 'Tracing & Simulating...';
+
+      try {
+        let res;
+        if (currentMode === 'python') {
+          res = await fetch('/api/analyze_python', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              python_code: document.getElementById('pythonInput').value,
+              input_shape: document.getElementById('inputShape').value,
+              model_class: document.getElementById('modelClass').value,
+              backend: document.getElementById('backendSelectPy').value
+            })
+          });
+        } else {
+          res = await fetch('/api/analyze', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              graph_json: document.getElementById('graphInput').value,
+              backend: document.getElementById('backendSelectJson').value
+            })
+          });
+        }
+
+        const data = await res.json();
+        if (!res.ok) {
+          errBox.textContent = data.error || 'Analysis failed';
+          return;
+        }
+
+        const extraTag = data.traced_class ? ` | ${data.traced_class} (${data.traced_nodes} nodes)` : '';
+        document.getElementById('backendTag').textContent = `${data.backend} (${data.execution_ms.toFixed(1)} ms)${extraTag}`;
+        document.getElementById('mParams').textContent = fmtHuman(data.symbolic.total_params);
+        document.getElementById('mFlops').textContent = fmtHuman(data.symbolic.total_flops);
+        const memBytes = data.symbolic.peak_activation_bytes;
+        const memMB = memBytes / (1024 * 1024);
+        document.getElementById('mMem').textContent = memMB < 0.01 ? (memBytes / 1024).toFixed(1) + ' KB' : memMB.toFixed(2) + ' MB';
+        document.getElementById('mAI').textContent = data.symbolic.avg_arithmetic_intensity.toFixed(1) + ' F/B';
+
+        const grouped = [];
+        const seen = new Map();
+        let critTypes = 0, warnTypes = 0;
+
+        data.findings.forEach(f => {
+          if (seen.has(f.title)) {
+            seen.get(f.title).cascaded.push(f.layer_id);
+          } else {
+            const item = { ...f, cascaded: [] };
+            seen.set(f.title, item);
+            grouped.push(item);
+            if (f.severity === 'CRITICAL') critTypes++;
+            if (f.severity === 'WARNING') warnTypes++;
+          }
+        });
+
+        const score = Math.max(0, 100 - critTypes * 35 - warnTypes * 15);
+        const hEl = document.getElementById('mHealth');
+        const vEl = document.getElementById('mVerdict');
+        hEl.textContent = score + '/100';
+        if (score >= 85) { hEl.style.color = 'var(--ok)'; vEl.textContent = 'Ready to Train'; }
+        else if (score >= 50) { hEl.style.color = 'var(--warn)'; vEl.textContent = 'Needs Tuning'; }
+        else { hEl.style.color = 'var(--crit)'; vEl.textContent = 'Likely to Diverge'; }
+
+        const fBox = document.getElementById('findingsBox');
+        fBox.innerHTML = '';
+        grouped.forEach(f => {
+          const div = document.createElement('div');
+          div.className = 'finding ' + f.severity;
+          const cascadeHtml = f.cascaded.length > 0
+            ? `<div class="cascade">Cascaded to ${f.cascaded.length} downstream layer(s): ${f.cascaded.map(id => `<code>${id}</code>`).join(', ')}</div>`
+            : '';
+          div.innerHTML = `
+            <h4><span class="badge ${f.severity}">${f.severity}</span>${f.title} <span style="color:var(--muted); font-weight:400;">@ ${f.layer_id}</span></h4>
+            <p><strong>What:</strong> ${cleanTextNumbers(f.what)}</p>
+            <p><strong>Cause:</strong> ${f.cause}</p>
+            <p><strong>Effect:</strong> ${f.effect}</p>
+            <p><strong>Fix:</strong> ${f.fix}</p>
+            ${cascadeHtml}
+          `;
+          fBox.appendChild(div);
+        });
+
+        const tbody = document.getElementById('layersTable');
+        tbody.innerHTML = '';
+        data.layers.forEach(l => {
+          const tr = document.createElement('tr');
+          tr.innerHTML = `
+            <td><strong>${l.id}</strong></td>
+            <td>${fmtCount(l.params)}</td>
+            <td>${fmtCount(l.flops)}</td>
+            <td>${varCell(l.act_var, l.output_elems, l.is_pooled)}</td>
+            <td>${gradCell(l.grad_norm)}</td>
+            <td>${attnCell(l.attn_entropy)}</td>
+            <td>${cosCell(l.token_cos_sim)}</td>
+          `;
+          tbody.appendChild(tr);
+        });
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Run Architecture Simulation';
+      }
+    }
+
+
+    async function loadStatus() {
+      try {
+        const res = await fetch('/api/status');
+        const st = await res.json();
+        const hwLabel = st.pytorch_available ? `PyTorch: ${st.accelerator} (${st.device_name})` : 'Graph JSON Mode (pip install torch for Python)';
+        document.getElementById('backendTag').textContent = `Ready | ${hwLabel}`;
+      } catch (e) {}
+    }
+    loadStatus();
+    loadExamples();
+  </script>
+</body>
+</html>

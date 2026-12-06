@@ -1,0 +1,96 @@
+name: Build & Release DanSim Installers
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: macOS (Apple Silicon + Metal GPU)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build macOS .pkg installer
+        env:
+          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.5.0' }}
+        run: |
+          VER="${DANSIM_VERSION#v}"
+          chmod +x packaging/build_pkg.sh
+          DANSIM_VERSION="$VER" ./packaging/build_pkg.sh
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dansim-macos
+          path: DanSim-v*-macOS-*.pkg
+
+  build-linux:
+    name: Linux (Ubuntu/Debian .deb + .tar.gz)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Linux .deb and .tar.gz
+        env:
+          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.5.0' }}
+        run: |
+          VER="${DANSIM_VERSION#v}"
+          chmod +x packaging/build_linux.sh
+          DANSIM_VERSION="$VER" ./packaging/build_linux.sh
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dansim-linux
+          path: |
+            DanSim-v*-Linux-*.deb
+            DanSim-v*-Linux-*.tar.gz
+
+  build-windows:
+    name: Windows (64-bit Setup.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure & Build C++20 Engine (MSVC)
+        run: |
+          cmake -S . -B build_win -DCMAKE_BUILD_TYPE=Release -DDANSIM_ENABLE_MLX=OFF
+          cmake --build build_win --config Release --parallel
+
+      - name: Build Windows Installer (Inno Setup)
+        shell: cmd
+        run: |
+          iscc packaging\windows_installer.iss
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dansim-windows
+          path: DanSim-v*-Windows-Setup.exe
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-macos, build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform installers
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*

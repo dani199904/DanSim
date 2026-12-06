@@ -1,0 +1,12 @@
+{
+  "model_name": "SwinBlock_Broken_NoLN_BadScale",
+  "input_shape": [1, 49, 96],
+  "nodes": [
+    { "id": "w_msa", "op": "WindowAttention", "inputs": ["input"], "params": { "num_heads": 3, "attn_scale": 5.0, "init_scale": 1.2 } },
+    { "id": "res1", "op": "Add", "inputs": ["w_msa", "input"] },
+    { "id": "mlp_fc1", "op": "Linear", "inputs": ["res1"], "params": { "out_features": 384, "init_scale": 1.0 } },
+    { "id": "mlp_gelu", "op": "GELU", "inputs": ["mlp_fc1"] },
+    { "id": "mlp_fc2", "op": "Linear", "inputs": ["mlp_gelu"], "params": { "out_features": 96, "init_scale": 1.0 } },
+    { "id": "res2", "op": "Add", "inputs": ["mlp_fc2", "res1"] }
+  ]
+}

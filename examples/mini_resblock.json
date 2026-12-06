@@ -1,0 +1,13 @@
+{
+  "model_name": "MiniResBlock_CNN",
+  "input_shape": [1, 64, 32, 32],
+  "nodes": [
+    { "id": "conv1", "op": "Conv2D", "inputs": ["input"], "params": { "out_channels": 64, "kernel_size": 3, "stride": 1, "padding": 1 } },
+    { "id": "bn1", "op": "BatchNorm", "inputs": ["conv1"] },
+    { "id": "relu1", "op": "ReLU", "inputs": ["bn1"] },
+    { "id": "conv2", "op": "Conv2D", "inputs": ["relu1"], "params": { "out_channels": 64, "kernel_size": 3, "stride": 1, "padding": 1 } },
+    { "id": "bn2", "op": "BatchNorm", "inputs": ["conv2"] },
+    { "id": "res_add", "op": "Add", "inputs": ["bn2", "input"] },
+    { "id": "relu2", "op": "ReLU", "inputs": ["res_add"] }
+  ]
+}

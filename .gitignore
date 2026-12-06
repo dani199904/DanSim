@@ -1,0 +1,19 @@
+# Build directories
+build/
+build_*/
+cmake-build-*/
+
+# Compiled installers & archives
+*.pkg
+*.dmg
+*.deb
+*.exe
+*.tar.gz
+*.zip
+
+# Python & OS artifacts
+__pycache__/
+*.pyc
+.DS_Store
+.vscode/
+.idea/
