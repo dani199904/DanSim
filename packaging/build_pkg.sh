@@ -34,7 +34,7 @@ mkdir -p "${STAGE_DIR}/Applications/DanSim.app/Contents/Resources"
 cp "${BUILD_DIR}/dansim" "${STAGE_DIR}/usr/local/bin/dansim"
 chmod +x "${STAGE_DIR}/usr/local/bin/dansim"
 
-METALLIB_FILE="$(find "${BUILD_DIR}" -name "mlx.metallib" -print -quit 2>/dev/null || true)"
+METALLIB_FILE="$(find "${BUILD_DIR}" -name "*.metallib" -print -quit 2>/dev/null || true)"
 if [[ -n "${METALLIB_FILE}" && -f "${METALLIB_FILE}" ]]; then
 echo "[Info] Found Metal library: ${METALLIB_FILE}"
 cp "${METALLIB_FILE}" "${STAGE_DIR}/usr/local/bin/mlx.metallib"
