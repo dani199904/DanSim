@@ -64,7 +64,7 @@ std::vector<DiagnosticFinding> ExplainerEngine::explain(const ComputeGraph& grap
                     "Weights in this layer will barely update during backpropagation.",
                     "Check Pre-LN placement, attention temperature scaling (1/sqrt(d_k)), or add a skip connection."
                 });
-            } else if (n.diag.grad_norm > 50.0f) {
+            } else if (n.diag.grad_norm > 100.0f) {
                 findings.push_back({
                     Severity::WARNING, n.id, "Gradient Explosion Risk",
                     "Gradient norm reached " + std::to_string(n.diag.grad_norm) + ".",

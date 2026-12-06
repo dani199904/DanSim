@@ -246,7 +246,7 @@ DiagnosticSummary MLXEngine::run_diagnostics(ComputeGraph& graph, int seed) {
                 a_map.emplace(node.id, out);
                 last_out = out;
             }
-            return mx::mean(mx::square(last_out));
+            return mx::sum(last_out) / std::sqrt(static_cast<float>(std::max<size_t>(1, last_out.size())));
         };
 
         std::vector<int> argnums;
