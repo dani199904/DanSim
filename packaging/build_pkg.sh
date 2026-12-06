@@ -47,6 +47,11 @@ cp "${ROOT_DIR}/python/dansim_bridge.py" "${STAGE_DIR}/usr/local/share/dansim/py
 cp "${ROOT_DIR}/examples/"* "${STAGE_DIR}/usr/local/share/dansim/examples/"
 cp "${ROOT_DIR}/ui/"* "${STAGE_DIR}/usr/local/share/dansim/ui/"
 
+if [[ -f "${ROOT_DIR}/packaging/AppIcon.icns" ]]; then
+    echo "[Info] Bundling App Icon..."
+    cp "${ROOT_DIR}/packaging/AppIcon.icns" "${STAGE_DIR}/Applications/DanSim.app/Contents/Resources/AppIcon.icns"
+fi
+
 cat <<'STUDIO_EOF' > "${STAGE_DIR}/usr/local/bin/dansim-studio"
 #!/usr/bin/env bash
 exec python3 /usr/local/share/dansim/ui/server.py "$@"
@@ -69,6 +74,8 @@ cat <<PLIST > "${STAGE_DIR}/Applications/DanSim.app/Contents/Info.plist"
     <string>${VERSION}</string>
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleExecutable</key>
     <string>DanSimLauncher</string>
     <key>CFBundlePackageType</key>
@@ -82,6 +89,9 @@ PLIST
 cat <<'LAUNCHER' > "${STAGE_DIR}/Applications/DanSim.app/Contents/MacOS/DanSimLauncher"
 #!/usr/bin/env bash
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/miniconda3/bin:$HOME/miniforge3/bin:$HOME/anaconda3/bin:$HOME/.pyenv/shims:$PATH"
+
+pkill -f "/usr/local/share/dansim/ui/server.py" 2>/dev/null || true
+lsof -ti :8765 | xargs kill -9 2>/dev/null || true
 
 PYTHON_BIN=""
 for cand in "$(command -v python3 2>/dev/null || true)" /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
