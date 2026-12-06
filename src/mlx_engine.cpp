@@ -134,7 +134,7 @@ DiagnosticSummary MLXEngine::run_diagnostics(ComputeGraph& graph, int seed) {
             node.diag.dead_ratio = dead.item<float>();
         } else if (node.op == OpType::GELU) {
             auto c = mx::array(0.7978845608f);
-            out = 0.5f * cur * (1.0f + mx::tanh(c * (cur + 0.044715f * mx::power(cur, 3.0f))));
+            out = 0.5f * cur * (1.0f + mx::tanh(c * (cur + 0.044715f * mx::power(cur, mx::array(3.0f)))));
         } else if (node.op == OpType::Add) {
             out = cur;
             for (size_t k = 1; k < node.inputs.size(); ++k) out = out + acts.at(node.inputs[k]);
@@ -228,7 +228,7 @@ DiagnosticSummary MLXEngine::run_diagnostics(ComputeGraph& graph, int seed) {
                 } else if (node.op == OpType::ReLU) {
                     out = mx::maximum(cur, mx::array(0.0f));
                 } else if (node.op == OpType::GELU) {
-                    out = 0.5f * cur * (1.0f + mx::tanh(0.7978845608f * (cur + 0.044715f * mx::power(cur, 3.0f))));
+                    out = 0.5f * cur * (1.0f + mx::tanh(0.7978845608f * (cur + 0.044715f * mx::power(cur, mx::array(3.0f)))));
                 } else if (node.op == OpType::Add) {
                     out = cur;
                     for (size_t k = 1; k < node.inputs.size(); ++k) out = out + a_map.at(node.inputs[k]);
