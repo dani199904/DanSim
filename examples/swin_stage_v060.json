@@ -1,0 +1,119 @@
+{
+  "model_name": "SwinStageBlock",
+  "input_shape": [
+    1,
+    64,
+    64
+  ],
+  "nodes": [
+    {
+      "id": "in_proj",
+      "op": "Linear",
+      "inputs": [
+        "input"
+      ],
+      "params": {
+        "out_features": 64
+      }
+    },
+    {
+      "id": "norm1",
+      "op": "LayerNorm",
+      "inputs": [
+        "in_proj"
+      ]
+    },
+    {
+      "id": "attn",
+      "op": "WindowAttention",
+      "inputs": [
+        "norm1"
+      ],
+      "params": {
+        "num_heads": 4,
+        "window_size": 4,
+        "shift_size": 2,
+        "use_rpb": 1
+      }
+    },
+    {
+      "id": "fuse_add_1",
+      "op": "Add",
+      "inputs": [
+        "in_proj",
+        "attn"
+      ],
+      "params": {
+        "scale": 1.0
+      }
+    },
+    {
+      "id": "norm2",
+      "op": "LayerNorm",
+      "inputs": [
+        "fuse_add_1"
+      ]
+    },
+    {
+      "id": "fc1",
+      "op": "Linear",
+      "inputs": [
+        "norm2"
+      ],
+      "params": {
+        "out_features": 128
+      }
+    },
+    {
+      "id": "act",
+      "op": "GELU",
+      "inputs": [
+        "fc1"
+      ]
+    },
+    {
+      "id": "fc2",
+      "op": "Linear",
+      "inputs": [
+        "act"
+      ],
+      "params": {
+        "out_features": 64
+      }
+    },
+    {
+      "id": "fuse_add_2",
+      "op": "Add",
+      "inputs": [
+        "fc2",
+        "in_proj",
+        "attn"
+      ],
+      "params": {
+        "scale": 1.0
+      }
+    },
+    {
+      "id": "downsample",
+      "op": "PatchMerging",
+      "inputs": [
+        "fuse_add_2"
+      ],
+      "params": {
+        "out_features": 128,
+        "H": 8,
+        "W": 8
+      }
+    },
+    {
+      "id": "head",
+      "op": "Linear",
+      "inputs": [
+        "downsample"
+      ],
+      "params": {
+        "out_features": 32
+      }
+    }
+  ]
+}

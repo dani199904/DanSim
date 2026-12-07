@@ -1,0 +1,141 @@
+{
+  "model_name": "ConvNeXtUNetBlock",
+  "input_shape": [
+    1,
+    3,
+    64,
+    64
+  ],
+  "nodes": [
+    {
+      "id": "stem",
+      "op": "Conv2D",
+      "inputs": [
+        "input"
+      ],
+      "params": {
+        "out_channels": 32,
+        "kernel_size": 3,
+        "stride": 2,
+        "padding": 1,
+        "groups": 1,
+        "dilation": 1
+      }
+    },
+    {
+      "id": "bn0",
+      "op": "BatchNorm",
+      "inputs": [
+        "stem"
+      ]
+    },
+    {
+      "id": "dwconv",
+      "op": "Conv2D",
+      "inputs": [
+        "bn0"
+      ],
+      "params": {
+        "out_channels": 32,
+        "kernel_size": 7,
+        "stride": 1,
+        "padding": 3,
+        "groups": 32,
+        "dilation": 1
+      }
+    },
+    {
+      "id": "bn1",
+      "op": "BatchNorm",
+      "inputs": [
+        "dwconv"
+      ]
+    },
+    {
+      "id": "pw1",
+      "op": "Conv2D",
+      "inputs": [
+        "bn1"
+      ],
+      "params": {
+        "out_channels": 64,
+        "kernel_size": 1,
+        "stride": 1,
+        "padding": 0,
+        "groups": 1,
+        "dilation": 1
+      }
+    },
+    {
+      "id": "act",
+      "op": "SiLU",
+      "inputs": [
+        "pw1"
+      ]
+    },
+    {
+      "id": "pw2",
+      "op": "Conv2D",
+      "inputs": [
+        "act"
+      ],
+      "params": {
+        "out_channels": 32,
+        "kernel_size": 1,
+        "stride": 1,
+        "padding": 0,
+        "groups": 1,
+        "dilation": 1
+      }
+    },
+    {
+      "id": "fuse_add_1",
+      "op": "Add",
+      "inputs": [
+        "bn0",
+        "pw2"
+      ],
+      "params": {
+        "scale": 1.0
+      }
+    },
+    {
+      "id": "up",
+      "op": "ConvTranspose2D",
+      "inputs": [
+        "fuse_add_1"
+      ],
+      "params": {
+        "out_channels": 16,
+        "kernel_size": 2,
+        "stride": 2,
+        "padding": 0,
+        "output_padding": 0,
+        "groups": 1,
+        "dilation": 1
+      }
+    },
+    {
+      "id": "up_act",
+      "op": "SiLU",
+      "inputs": [
+        "up"
+      ]
+    },
+    {
+      "id": "head",
+      "op": "Conv2D",
+      "inputs": [
+        "up_act"
+      ],
+      "params": {
+        "out_channels": 3,
+        "kernel_size": 1,
+        "stride": 1,
+        "padding": 0,
+        "groups": 1,
+        "dilation": 1
+      }
+    }
+  ]
+}

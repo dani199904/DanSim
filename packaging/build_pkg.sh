@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${DANSIM_VERSION:-0.5.1}"
+VERSION="${DANSIM_VERSION:-0.6.0}"
 ARCH="$(uname -m)"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build_macos"
@@ -43,7 +43,7 @@ else
     echo "[Warn] mlx.metallib not found in ${BUILD_DIR}"
 fi
 
-cp "${ROOT_DIR}/python/dansim_bridge.py" "${STAGE_DIR}/usr/local/share/dansim/python/"
+cp "${ROOT_DIR}/python/"*.py "${STAGE_DIR}/usr/local/share/dansim/python/"
 cp "${ROOT_DIR}/examples/"* "${STAGE_DIR}/usr/local/share/dansim/examples/"
 cp "${ROOT_DIR}/ui/"* "${STAGE_DIR}/usr/local/share/dansim/ui/"
 
@@ -69,7 +69,7 @@ cat <<PLIST > "${STAGE_DIR}/Applications/DanSim.app/Contents/Info.plist"
     <key>CFBundleDisplayName</key>
     <string>DanSim Studio</string>
     <key>CFBundleIdentifier</key>
-    <string>uk.co.dansonmarketing.dansim</string>
+    <string>dev.danialahmed.dansim</string>
     <key>CFBundleVersion</key>
     <string>${VERSION}</string>
     <key>CFBundleShortVersionString</key>
@@ -119,7 +119,7 @@ chmod +x "${STAGE_DIR}/Applications/DanSim.app/Contents/MacOS/DanSimLauncher"
 echo "[4/4] Packaging native macOS installer: ${OUT_PKG}..."
 pkgbuild \
     --root "${STAGE_DIR}" \
-    --identifier "uk.co.dansonmarketing.dansim" \
+    --identifier "dev.danialahmed.dansim" \
     --version "${VERSION}" \
     --install-location "/" \
     "${OUT_PKG}"

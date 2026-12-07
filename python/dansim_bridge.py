@@ -7,6 +7,7 @@ and CLS token slicing) using a runtime autograd-lineage tracer.
 """
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -62,36 +63,80 @@ def _sanitize_id(name: str) -> str:
     return name.replace(".", "_") if name else "layer"
 
 
+def _is_rmsnorm(mod: nn.Module) -> bool:
+    rms_cls = getattr(nn, "RMSNorm", None)
+    if rms_cls is not None and isinstance(mod, rms_cls):
+        return True
+    return "RMSNorm" in mod.__class__.__name__
+
+
+def _is_swiglu(mod: nn.Module) -> bool:
+    cname = mod.__class__.__name__
+    if "SwiGLU" in cname:
+        return True
+    if hasattr(mod, "gate_proj") and hasattr(mod, "up_proj") and hasattr(mod, "down_proj"):
+        return True
+    if hasattr(mod, "w1") and hasattr(mod, "w2") and hasattr(mod, "w3"):
+        if any(k in cname for k in ("MLP", "FFN", "FeedForward", "SwiGLU")):
+            return True
+    return False
+
+
+def _is_rope(mod: nn.Module) -> bool:
+    cname = mod.__class__.__name__
+    return ("RoPE" in cname or "Rotary" in cname) and ("Attention" not in cname)
+
+
+def _is_patch_merging(mod: nn.Module) -> bool:
+    return "PatchMerging" in mod.__class__.__name__
+
+
+def _is_cyclic_shift(mod: nn.Module) -> bool:
+    cname = mod.__class__.__name__
+    return "CyclicShift" in cname or cname == "Roll"
+
+
 def _is_leaf_for_dansim(mod: nn.Module) -> bool:
-    return isinstance(
-        mod,
-        (
-            nn.Conv2d,
-            nn.Linear,
-            nn.ReLU,
-            nn.GELU,
-            nn.LayerNorm,
-            nn.BatchNorm2d,
-            nn.BatchNorm1d,
-            nn.Softmax,
-            nn.MultiheadAttention,
-            nn.TransformerEncoderLayer,
-        ),
-    ) or ("Attention" in mod.__class__.__name__ and len(list(mod.children())) <= 4)
+    return (
+        isinstance(
+            mod,
+            (
+                nn.Conv2d,
+                nn.ConvTranspose2d,
+                nn.Linear,
+                nn.ReLU,
+                nn.GELU,
+                nn.SiLU,
+                nn.LayerNorm,
+                nn.BatchNorm2d,
+                nn.BatchNorm1d,
+                nn.Softmax,
+                nn.MultiheadAttention,
+                nn.TransformerEncoderLayer,
+            ),
+        )
+        or _is_rmsnorm(mod)
+        or _is_swiglu(mod)
+        or _is_rope(mod)
+        or _is_patch_merging(mod)
+        or _is_cyclic_shift(mod)
+        or ("Attention" in mod.__class__.__name__ and len(list(mod.children())) <= 6)
+    )
 
 
 def _find_upstream_nodes(
     tensor: torch.Tensor,
     grad_fn_to_node: Dict[Any, str],
-) -> Tuple[List[str], Optional[str], bool]:
+) -> Tuple[List[str], Optional[str], bool, bool]:
     if not isinstance(tensor, torch.Tensor) or tensor.grad_fn is None:
-        return ["input"], None, False
+        return ["input"], None, False, False
 
     found_nodes: List[str] = []
     seen_fns = set()
     q = deque([tensor.grad_fn])
     detected_act: Optional[str] = None
     has_div = False
+    has_roll = False
 
     while q:
         fn = q.popleft()
@@ -110,8 +155,12 @@ def _find_upstream_nodes(
             detected_act = "ReLU"
         elif "GeluBackward" in fn_name and detected_act is None:
             detected_act = "GELU"
+        elif "SiluBackward" in fn_name and detected_act is None:
+            detected_act = "SiLU"
         if "DivBackward" in fn_name:
             has_div = True
+        if "RollBackward" in fn_name:
+            has_roll = True
 
         for next_fn, _ in getattr(fn, "next_functions", ()):
             if next_fn is None:
@@ -120,7 +169,7 @@ def _find_upstream_nodes(
                 continue
             q.append(next_fn)
 
-    return (found_nodes if found_nodes else ["input"]), detected_act, has_div
+    return (found_nodes if found_nodes else ["input"]), detected_act, has_div, has_roll
 
 
 def export_to_json(
@@ -143,7 +192,15 @@ def export_to_json(
             continue
         if _is_leaf_for_dansim(mod):
             leaf_modules.append((mod_name, mod))
-            if isinstance(mod, (nn.TransformerEncoderLayer, nn.MultiheadAttention)) or "Attention" in mod.__class__.__name__:
+            if (
+                isinstance(mod, (nn.TransformerEncoderLayer, nn.MultiheadAttention))
+                or "Attention" in mod.__class__.__name__
+                or _is_rmsnorm(mod)
+                or _is_swiglu(mod)
+                or _is_rope(mod)
+                or _is_patch_merging(mod)
+                or _is_cyclic_shift(mod)
+            ):
                 skip_prefixes.append(mod_name)
 
     nodes_ir: List[Dict[str, Any]] = []
@@ -181,7 +238,7 @@ def export_to_json(
             if not isinstance(in_tensor, torch.Tensor) or not isinstance(out_tensor, torch.Tensor):
                 return
 
-            upstream, func_act, has_div = _find_upstream_nodes(in_tensor, grad_fn_to_node)
+            upstream, func_act, has_div, has_roll = _find_upstream_nodes(in_tensor, grad_fn_to_node)
             in_shape = tuple(in_tensor.shape)
             out_shape = tuple(out_tensor.shape)
 
@@ -242,11 +299,17 @@ def export_to_json(
             else:
                 resolved_in = upstream[0]
 
-            if func_act in ("ReLU", "GELU"):
+            if func_act in ("ReLU", "GELU", "SiLU"):
                 act_id = next_helper(func_act.lower())
                 nodes_ir.append({"id": act_id, "op": func_act, "inputs": [resolved_in]})
                 node_shapes[act_id] = node_shapes.get(resolved_in, in_shape)
                 resolved_in = act_id
+
+            if has_roll and not _is_cyclic_shift(module):
+                rid = next_helper("cyclic_shift")
+                nodes_ir.append({"id": rid, "op": "CyclicShift", "inputs": [resolved_in], "params": {"shift_size": -3}})
+                node_shapes[rid] = node_shapes.get(resolved_in, in_shape)
+                resolved_in = rid
 
             resolved_in = ensure_shape_compat(resolved_in, len(in_shape))
             nid = _sanitize_id(mod_name)
@@ -322,19 +385,84 @@ def export_to_json(
                 k = module.kernel_size[0] if isinstance(module.kernel_size, tuple) else module.kernel_size
                 s = module.stride[0] if isinstance(module.stride, tuple) else module.stride
                 p = module.padding[0] if isinstance(module.padding, tuple) else module.padding
+                d = module.dilation[0] if isinstance(module.dilation, tuple) else module.dilation
                 ir_node = {
                     "id": nid, "op": "Conv2D", "inputs": [resolved_in],
                     "params": {
                         "out_channels": int(module.out_channels),
                         "kernel_size": int(k), "stride": int(s), "padding": int(p),
+                        "groups": int(module.groups), "dilation": int(d),
                     },
                 }
+            elif isinstance(module, nn.ConvTranspose2d):
+                k = module.kernel_size[0] if isinstance(module.kernel_size, tuple) else module.kernel_size
+                s = module.stride[0] if isinstance(module.stride, tuple) else module.stride
+                p = module.padding[0] if isinstance(module.padding, tuple) else module.padding
+                op = module.output_padding[0] if isinstance(module.output_padding, tuple) else module.output_padding
+                d = module.dilation[0] if isinstance(module.dilation, tuple) else module.dilation
+                ir_node = {
+                    "id": nid, "op": "ConvTranspose2D", "inputs": [resolved_in],
+                    "params": {
+                        "out_channels": int(module.out_channels),
+                        "kernel_size": int(k), "stride": int(s), "padding": int(p),
+                        "output_padding": int(op), "groups": int(module.groups), "dilation": int(d),
+                    },
+                }
+            elif _is_patch_merging(module):
+                params: Dict[str, Any] = {}
+                if len(in_shape) == 3:
+                    params["out_features"] = int(out_shape[-1])
+                    res = getattr(module, "input_resolution", None)
+                    if isinstance(res, (tuple, list)) and len(res) == 2:
+                        params["H"], params["W"] = int(res[0]), int(res[1])
+                    else:
+                        side = int(math.isqrt(in_shape[1]))
+                        if side * side == in_shape[1]:
+                            params["H"], params["W"] = side, side
+                elif len(in_shape) == 4:
+                    if out_shape[1] == max(1, (in_shape[1] + 1) // 2) and out_shape[2] == max(1, (in_shape[2] + 1) // 2):
+                        params["layout"] = "NHWC"
+                        params["out_features"] = int(out_shape[-1])
+                    else:
+                        params["layout"] = "NCHW"
+                        params["out_features"] = int(out_shape[1])
+                ir_node = {"id": nid, "op": "PatchMerging", "inputs": [resolved_in], "params": params}
+            elif _is_swiglu(module):
+                hid = None
+                for attr in ("gate_proj", "w1", "fc1"):
+                    sub = getattr(module, attr, None)
+                    if isinstance(sub, nn.Linear):
+                        hid = int(sub.out_features)
+                        break
+                if hid is None:
+                    hid = int(getattr(module, "hidden_features", getattr(module, "hidden_dim", in_shape[-1] * 4)))
+                ir_node = {
+                    "id": nid, "op": "SwiGLU", "inputs": [resolved_in],
+                    "params": {"hidden_features": int(hid), "out_features": int(out_shape[-1])},
+                }
+            elif _is_rmsnorm(module):
+                eps = float(getattr(module, "eps", 1e-6))
+                ir_node = {"id": nid, "op": "RMSNorm", "inputs": [resolved_in], "params": {"eps": eps}}
+            elif _is_rope(module):
+                nhead = int(getattr(module, "num_heads", 1))
+                theta = float(getattr(module, "rope_theta", getattr(module, "theta", getattr(module, "base", 10000.0))))
+                ir_node = {
+                    "id": nid, "op": "RoPE", "inputs": [resolved_in],
+                    "params": {"num_heads": nhead, "rope_theta": theta},
+                }
+            elif _is_cyclic_shift(module):
+                sh = getattr(module, "shift_size", getattr(module, "shifts", -3))
+                if isinstance(sh, (tuple, list)):
+                    sh = sh[0]
+                ir_node = {"id": nid, "op": "CyclicShift", "inputs": [resolved_in], "params": {"shift_size": int(sh)}}
             elif isinstance(module, nn.Linear):
                 ir_node = {"id": nid, "op": "Linear", "inputs": [resolved_in], "params": {"out_features": int(module.out_features)}}
             elif isinstance(module, nn.ReLU):
                 ir_node = {"id": nid, "op": "ReLU", "inputs": [resolved_in]}
             elif isinstance(module, nn.GELU):
                 ir_node = {"id": nid, "op": "GELU", "inputs": [resolved_in]}
+            elif isinstance(module, nn.SiLU):
+                ir_node = {"id": nid, "op": "SiLU", "inputs": [resolved_in]}
             elif isinstance(module, nn.LayerNorm):
                 ir_node = {"id": nid, "op": "LayerNorm", "inputs": [resolved_in]}
             elif isinstance(module, (nn.BatchNorm2d, nn.BatchNorm1d)):
@@ -343,9 +471,22 @@ def export_to_json(
                 ir_node = {"id": nid, "op": "Softmax", "inputs": [resolved_in]}
             elif isinstance(module, nn.MultiheadAttention) or "Attention" in module.__class__.__name__:
                 nhead = int(getattr(module, "num_heads", 4))
-                params: Dict[str, Any] = {"num_heads": nhead}
+                params = {"num_heads": nhead}
                 if hasattr(module, "attn_scale"):
                     params["attn_scale"] = float(module.attn_scale)
+                ws = getattr(module, "window_size", None)
+                if ws is not None:
+                    params["window_size"] = int(ws[0] if isinstance(ws, (tuple, list)) else ws)
+                sh = getattr(module, "shift_size", 0)
+                if isinstance(sh, (tuple, list)):
+                    sh = sh[0]
+                if sh:
+                    params["shift_size"] = int(sh)
+                if hasattr(module, "relative_position_bias_table") or bool(getattr(module, "use_rpb", False)):
+                    params["use_rpb"] = 1
+                if bool(getattr(module, "use_rope", False)) or hasattr(module, "rotary_emb"):
+                    params["use_rope"] = 1
+                    params["rope_theta"] = float(getattr(module, "rope_theta", 10000.0))
                 ir_node = {"id": nid, "op": "WindowAttention", "inputs": [resolved_in], "params": params}
 
             if ir_node is not None:

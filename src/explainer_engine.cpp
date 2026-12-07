@@ -52,11 +52,19 @@ std::vector<DiagnosticFinding> ExplainerEngine::explain(const ComputeGraph& grap
         }
 
         // 2. Gradient Flow Vanishing / Exploding (only compare relative drop within same OpType)
-        if (n.diag.grad_norm >= 0.0f) {
+        if (std::isnan(n.diag.grad_norm) || n.diag.grad_norm >= 0.0f) {
             int op_key = static_cast<int>(n.op);
             float prev_same_op = prev_grad_by_op.count(op_key) ? prev_grad_by_op[op_key] : -1.0f;
 
-            if (n.diag.grad_norm < 1e-4f || (prev_same_op > 0.0f && n.diag.grad_norm < prev_same_op * 0.1f)) {
+            if (std::isnan(n.diag.grad_norm) || std::isinf(n.diag.grad_norm)) {
+                findings.push_back({
+                    Severity::CRITICAL, n.id, "Gradient Explosion (NaN/Inf)",
+                    "Gradient norm became non-finite (NaN/Inf).",
+                    "Unbounded activation variance, division by zero, or unstable residual scaling.",
+                    "Backpropagation has numerically diverged; weights will corrupt immediately.",
+                    "Insert Pre-LN before projections, reduce init_scale, or clamp attention logits."
+                });
+            } else if (n.diag.grad_norm < 1e-4f || (prev_same_op > 0.0f && n.diag.grad_norm < prev_same_op * 0.1f)) {
                 findings.push_back({
                     Severity::CRITICAL, n.id, "Gradient Vanishing Detected",
                     "Gradient norm collapsed to " + std::to_string(n.diag.grad_norm) + ".",
@@ -73,7 +81,10 @@ std::vector<DiagnosticFinding> ExplainerEngine::explain(const ComputeGraph& grap
                     "Apply LayerNorm before QKV/MLP or use LayerScale (e.g. 1e-4) on residual branch."
                 });
             }
-            prev_grad_by_op[op_key] = n.diag.grad_norm;
+
+            if (std::isfinite(n.diag.grad_norm)) {
+                prev_grad_by_op[op_key] = n.diag.grad_norm;
+            }
         }
 
         // 3. Attention Health (Entropy & Rank Collapse)
@@ -194,13 +205,23 @@ std::string ExplainerEngine::to_json(const ComputeGraph& graph,
         {"avg_arithmetic_intensity", sym.avg_arithmetic_intensity}
     };
     j["layers"] = nlohmann::json::array();
+    std::unordered_set<std::string> pooled_nodes;
     for (const auto& n : graph.nodes) {
+        bool from_pool = false;
+        for (const auto& inp : n.inputs) {
+            if (pooled_nodes.count(inp)) { from_pool = true; break; }
+        }
+        float var_limit = (n.op == OpType::Add) ? 25.0f : 10.0f;
+        bool skip_vanishing = (n.op == OpType::ReLU || n.op == OpType::GlobalAvgPool || from_pool);
+
         j["layers"].push_back({
             {"id", n.id},
             {"params", n.param_count},
             {"flops", n.flops},
             {"output_elems", n.output_shape.num_elements()},
             {"is_pooled", n.op == OpType::GlobalAvgPool},
+            {"var_limit", var_limit},
+            {"skip_vanishing", skip_vanishing},
             {"arithmetic_intensity", n.arithmetic_intensity},
             {"act_var", n.diag.act_var},
             {"grad_norm", n.diag.grad_norm},
@@ -208,6 +229,10 @@ std::string ExplainerEngine::to_json(const ComputeGraph& graph,
             {"token_cos_sim", n.diag.token_cos_sim},
             {"residual_ratio", n.diag.residual_ratio}
         });
+
+        if (n.op == OpType::GlobalAvgPool) {
+            pooled_nodes.insert(n.id);
+        }
     }
     j["findings"] = nlohmann::json::array();
     for (const auto& f : findings) {

@@ -1,8 +1,10 @@
 ; DanSim Studio Windows Installer Script (Inno Setup 6)
 #define MyAppName "DanSim Studio"
-#define MyAppVersion "0.5.0"
-#define MyAppPublisher "Danson Marketing"
-#define MyAppURL "https://dansonmarketing.co.uk"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.6.0"
+#endif
+#define MyAppPublisher "Danial Ahmed"
+#define MyAppURL "https://github.com"
 
 [Setup]
 AppId={{8D4F2E1A-9C3B-4A77-B5E2-71A9E3C2D050}

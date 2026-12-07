@@ -36,6 +36,95 @@ float get_float_param(const Node& node, const std::string& key, float default_va
     return default_val;
 }
 
+std::string get_string_param(const Node& node, const std::string& key, const std::string& default_val) {
+    auto it = node.params.find(key);
+    if (it != node.params.end() && std::holds_alternative<std::string>(it->second)) {
+        return std::get<std::string>(it->second);
+    }
+    return default_val;
+}
+
+void apply_rope_3d(std::vector<float>& data, int64_t B, int64_t Seq, int64_t D, int num_heads, float theta) {
+    int64_t H = (num_heads > 1 && D % num_heads == 0) ? num_heads : 1;
+    int64_t head_dim = D / H;
+    int64_t half = head_dim / 2;
+    if (half <= 0) return;
+    for (int64_t b = 0; b < B; ++b) {
+        for (int64_t t = 0; t < Seq; ++t) {
+            for (int64_t h = 0; h < H; ++h) {
+                float* ptr = data.data() + (b * Seq + t) * D + h * head_dim;
+                for (int64_t i = 0; i < half; ++i) {
+                    float freq = std::pow(theta, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+                    float ang = static_cast<float>(t) * freq;
+                    float c = std::cos(ang), s = std::sin(ang);
+                    float x1 = ptr[i], x2 = ptr[i + half];
+                    ptr[i] = x1 * c - x2 * s;
+                    ptr[i + half] = x1 * s + x2 * c;
+                }
+            }
+        }
+    }
+}
+
+CpuTensor apply_cyclic_shift(const CpuTensor& cur, int shift, int H_hint, int W_hint) {
+    if (shift == 0) return cur;
+    CpuTensor out;
+    out.shape = cur.shape;
+    out.data.resize(cur.data.size());
+    if (cur.shape.size() == 4) {
+        int64_t N = cur.shape[0], C = cur.shape[1], H = cur.shape[2], W = cur.shape[3];
+        int64_t kh = ((shift % H) + H) % H;
+        int64_t kw = ((shift % W) + W) % W;
+        for (int64_t n = 0; n < N; ++n) {
+            for (int64_t c = 0; c < C; ++c) {
+                for (int64_t h = 0; h < H; ++h) {
+                    int64_t sh = (h - kh + H) % H;
+                    for (int64_t w = 0; w < W; ++w) {
+                        int64_t sw = (w - kw + W) % W;
+                        out.data[((n * C + c) * H + h) * W + w] = cur.data[((n * C + c) * H + sh) * W + sw];
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    if (cur.shape.size() == 3) {
+        int64_t B = cur.shape[0], Seq = cur.shape[1], C = cur.shape[2];
+        int64_t H = H_hint, W = W_hint;
+        if (H <= 0 || W <= 0 || H * W != Seq) {
+            int64_t s = static_cast<int64_t>(std::round(std::sqrt(static_cast<double>(Seq))));
+            if (s * s == Seq) { H = s; W = s; }
+        }
+        if (H > 1 && W > 1 && H * W == Seq) {
+            int64_t kh = ((shift % H) + H) % H;
+            int64_t kw = ((shift % W) + W) % W;
+            for (int64_t b = 0; b < B; ++b) {
+                for (int64_t h = 0; h < H; ++h) {
+                    int64_t sh = (h - kh + H) % H;
+                    for (int64_t w = 0; w < W; ++w) {
+                        int64_t sw = (w - kw + W) % W;
+                        const float* src = cur.data.data() + (b * Seq + sh * W + sw) * C;
+                        float* dst = out.data.data() + (b * Seq + h * W + w) * C;
+                        std::copy(src, src + C, dst);
+                    }
+                }
+            }
+            return out;
+        }
+        int64_t ks = ((shift % Seq) + Seq) % Seq;
+        for (int64_t b = 0; b < B; ++b) {
+            for (int64_t t = 0; t < Seq; ++t) {
+                int64_t st = (t - ks + Seq) % Seq;
+                const float* src = cur.data.data() + (b * Seq + st) * C;
+                float* dst = out.data.data() + (b * Seq + t) * C;
+                std::copy(src, src + C, dst);
+            }
+        }
+        return out;
+    }
+    return cur;
+}
+
 CpuTensor randn(const std::vector<int64_t>& shape, std::mt19937& rng, float scale = 1.0f) {
     int64_t n = 1;
     for (auto d : shape) n *= d;
@@ -114,31 +203,39 @@ DiagnosticSummary CPUEngine::run_diagnostics(ComputeGraph& graph, int seed) {
             int K = get_int_param(node, "kernel_size", 3);
             int S = get_int_param(node, "stride", 1);
             int P = get_int_param(node, "padding", 0);
+            int64_t G = std::max<int64_t>(1, get_int_param(node, "groups", 1));
+            int Dil = std::max(1, get_int_param(node, "dilation", 1));
 
-            int64_t H_out = std::max<int64_t>(1, (H_in + 2 * P - K) / S + 1);
-            int64_t W_out = std::max<int64_t>(1, (W_in + 2 * P - K) / S + 1);
+            int64_t K_eff = static_cast<int64_t>(Dil) * (K - 1) + 1;
+            int64_t H_out = std::max<int64_t>(1, (H_in + 2 * P - K_eff) / S + 1);
+            int64_t W_out = std::max<int64_t>(1, (W_in + 2 * P - K_eff) / S + 1);
+            int64_t c_in_g = std::max<int64_t>(1, C_in / G);
+            int64_t c_out_g = std::max<int64_t>(1, C_out / G);
 
-            float fan_in = static_cast<float>(C_in * K * K);
+            float fan_in = static_cast<float>(c_in_g * K * K);
             float init_scale = get_float_param(node, "init_scale", std::sqrt(2.0f / fan_in));
-            auto W = randn({C_out, C_in, K, K}, rng, init_scale);
+            auto W = randn({C_out, c_in_g, K, K}, rng, init_scale);
 
             out.shape = {N, C_out, H_out, W_out};
             out.data.assign(static_cast<size_t>(N * C_out * H_out * W_out), 0.0f);
 
             for (int64_t n = 0; n < N; ++n) {
                 for (int64_t oc = 0; oc < C_out; ++oc) {
+                    int64_t grp = std::min(G - 1, oc / c_out_g);
                     for (int64_t oh = 0; oh < H_out; ++oh) {
                         for (int64_t ow = 0; ow < W_out; ++ow) {
                             float acc = 0.0f;
-                            for (int64_t ic = 0; ic < C_in; ++ic) {
+                            for (int64_t icl = 0; icl < c_in_g; ++icl) {
+                                int64_t ic = grp * c_in_g + icl;
+                                if (ic >= C_in) continue;
                                 for (int kh = 0; kh < K; ++kh) {
-                                    int64_t ih = oh * S - P + kh;
+                                    int64_t ih = oh * S - P + kh * Dil;
                                     if (ih < 0 || ih >= H_in) continue;
                                     for (int kw = 0; kw < K; ++kw) {
-                                        int64_t iw = ow * S - P + kw;
+                                        int64_t iw = ow * S - P + kw * Dil;
                                         if (iw < 0 || iw >= W_in) continue;
                                         float x_val = cur.data[((n * C_in + ic) * H_in + ih) * W_in + iw];
-                                        float w_val = W.data[((oc * C_in + ic) * K + kh) * K + kw];
+                                        float w_val = W.data[((oc * c_in_g + icl) * K + kh) * K + kw];
                                         acc += x_val * w_val;
                                     }
                                 }
@@ -150,6 +247,143 @@ DiagnosticSummary CPUEngine::run_diagnostics(ComputeGraph& graph, int seed) {
             }
 
             node.diag.grad_norm = (l2_norm(cur.data) * l2_norm(W.data)) /
+                                  std::sqrt(static_cast<float>(std::max<int64_t>(1, out.numel())));
+            total_g2 += node.diag.grad_norm * node.diag.grad_norm;
+        }
+        else if (node.op == OpType::ConvTranspose2D) {
+            int64_t N = cur.shape[0], C_in = cur.shape[1], H_in = cur.shape[2], W_in = cur.shape[3];
+            int64_t C_out = get_int_param(node, "out_channels", static_cast<int>(C_in));
+            int K = get_int_param(node, "kernel_size", 2);
+            int S = get_int_param(node, "stride", 2);
+            int P = get_int_param(node, "padding", 0);
+            int OP = get_int_param(node, "output_padding", 0);
+            int64_t G = std::max<int64_t>(1, get_int_param(node, "groups", 1));
+            int Dil = std::max(1, get_int_param(node, "dilation", 1));
+
+            int64_t H_out = std::max<int64_t>(1, (H_in - 1) * S - 2 * P + static_cast<int64_t>(Dil) * (K - 1) + OP + 1);
+            int64_t W_out = std::max<int64_t>(1, (W_in - 1) * S - 2 * P + static_cast<int64_t>(Dil) * (K - 1) + OP + 1);
+            int64_t c_in_g = std::max<int64_t>(1, C_in / G);
+            int64_t c_out_g = std::max<int64_t>(1, C_out / G);
+
+            float fan_in = static_cast<float>(c_in_g * K * K);
+            float init_scale = get_float_param(node, "init_scale", std::sqrt(2.0f / fan_in));
+            auto W = randn({C_in, c_out_g, K, K}, rng, init_scale);
+
+            out.shape = {N, C_out, H_out, W_out};
+            out.data.assign(static_cast<size_t>(N * C_out * H_out * W_out), 0.0f);
+
+            for (int64_t n = 0; n < N; ++n) {
+                for (int64_t ic = 0; ic < C_in; ++ic) {
+                    int64_t grp = std::min(G - 1, ic / c_in_g);
+                    for (int64_t ih = 0; ih < H_in; ++ih) {
+                        for (int64_t iw = 0; iw < W_in; ++iw) {
+                            float x_val = cur.data[((n * C_in + ic) * H_in + ih) * W_in + iw];
+                            for (int64_t ocl = 0; ocl < c_out_g; ++ocl) {
+                                int64_t oc = grp * c_out_g + ocl;
+                                if (oc >= C_out) continue;
+                                for (int kh = 0; kh < K; ++kh) {
+                                    int64_t oh = ih * S - P + kh * Dil;
+                                    if (oh < 0 || oh >= H_out) continue;
+                                    for (int kw = 0; kw < K; ++kw) {
+                                        int64_t ow = iw * S - P + kw * Dil;
+                                        if (ow < 0 || ow >= W_out) continue;
+                                        float w_val = W.data[((ic * c_out_g + ocl) * K + kh) * K + kw];
+                                        out.data[((n * C_out + oc) * H_out + oh) * W_out + ow] += x_val * w_val;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            node.diag.grad_norm = (l2_norm(cur.data) * l2_norm(W.data)) /
+                                  std::sqrt(static_cast<float>(std::max<int64_t>(1, out.numel())));
+            total_g2 += node.diag.grad_norm * node.diag.grad_norm;
+        }
+        else if (node.op == OpType::PatchMerging) {
+            std::string layout = get_string_param(node, "layout", "NCHW");
+            bool was_3d = (cur.shape.size() == 3);
+            bool was_nchw = (cur.shape.size() == 4 && layout == "NCHW");
+            int64_t N = cur.shape[0], H = 1, W = 1, C = cur.shape.back();
+            std::vector<float> nhwc;
+
+            if (was_3d) {
+                int64_t L = cur.shape[1];
+                H = get_int_param(node, "H", 0);
+                W = get_int_param(node, "W", 0);
+                if (H <= 0 || W <= 0 || H * W != L) {
+                    int64_t s = static_cast<int64_t>(std::round(std::sqrt(static_cast<double>(L))));
+                    if (s * s == L) { H = s; W = s; } else { H = 1; W = L; }
+                }
+                nhwc = cur.data;
+            } else if (was_nchw) {
+                C = cur.shape[1]; H = cur.shape[2]; W = cur.shape[3];
+                nhwc.resize(cur.data.size());
+                for (int64_t n = 0; n < N; ++n)
+                    for (int64_t h = 0; h < H; ++h)
+                        for (int64_t w = 0; w < W; ++w)
+                            for (int64_t c = 0; c < C; ++c)
+                                nhwc[((n * H + h) * W + w) * C + c] = cur.data[((n * C + c) * H + h) * W + w];
+            } else {
+                H = cur.shape[1]; W = cur.shape[2]; C = cur.shape[3];
+                nhwc = cur.data;
+            }
+
+            int64_t H_out = std::max<int64_t>(1, (H + 1) / 2);
+            int64_t W_out = std::max<int64_t>(1, (W + 1) / 2);
+            int64_t D4 = 4 * C;
+            int64_t out_c = get_int_param(node, "out_features", static_cast<int>(2 * C));
+            int64_t rows = N * H_out * W_out;
+            std::vector<float> merged(static_cast<size_t>(rows * D4), 0.0f);
+
+            for (int64_t n = 0; n < N; ++n) {
+                for (int64_t r = 0; r < H_out; ++r) {
+                    int64_t r0 = std::min(2 * r, H - 1), r1 = std::min(2 * r + 1, H - 1);
+                    for (int64_t col = 0; col < W_out; ++col) {
+                        int64_t c0 = std::min(2 * col, W - 1), c1 = std::min(2 * col + 1, W - 1);
+                        float* dst = merged.data() + ((n * H_out + r) * W_out + col) * D4;
+                        const float* p0 = nhwc.data() + ((n * H + r0) * W + c0) * C;
+                        const float* p1 = nhwc.data() + ((n * H + r1) * W + c0) * C;
+                        const float* p2 = nhwc.data() + ((n * H + r0) * W + c1) * C;
+                        const float* p3 = nhwc.data() + ((n * H + r1) * W + c1) * C;
+                        std::copy(p0, p0 + C, dst);
+                        std::copy(p1, p1 + C, dst + C);
+                        std::copy(p2, p2 + C, dst + 2 * C);
+                        std::copy(p3, p3 + C, dst + 3 * C);
+                        float mean = 0.0f;
+                        for (int64_t d = 0; d < D4; ++d) mean += dst[d];
+                        mean /= static_cast<float>(D4);
+                        float var = 0.0f;
+                        for (int64_t d = 0; d < D4; ++d) { float df = dst[d] - mean; var += df * df; }
+                        float inv_std = 1.0f / std::sqrt(var / static_cast<float>(D4) + 1e-5f);
+                        for (int64_t d = 0; d < D4; ++d) dst[d] = (dst[d] - mean) * inv_std;
+                    }
+                }
+            }
+
+            float init_scale = get_float_param(node, "init_scale", std::sqrt(2.0f / static_cast<float>(D4)));
+            auto Wmat = randn({D4, out_c}, rng, init_scale);
+            std::vector<float> proj(static_cast<size_t>(rows * out_c));
+            matmul_2d(merged.data(), Wmat.data.data(), proj.data(), rows, D4, out_c);
+
+            if (was_3d) {
+                out.shape = {N, H_out * W_out, out_c};
+                out.data = std::move(proj);
+            } else if (was_nchw) {
+                out.shape = {N, out_c, H_out, W_out};
+                out.data.resize(proj.size());
+                for (int64_t n = 0; n < N; ++n)
+                    for (int64_t r = 0; r < H_out; ++r)
+                        for (int64_t col = 0; col < W_out; ++col)
+                            for (int64_t c = 0; c < out_c; ++c)
+                                out.data[((n * out_c + c) * H_out + r) * W_out + col] = proj[((n * H_out + r) * W_out + col) * out_c + c];
+            } else {
+                out.shape = {N, H_out, W_out, out_c};
+                out.data = std::move(proj);
+            }
+
+            node.diag.grad_norm = (l2_norm(merged) * l2_norm(Wmat.data)) /
                                   std::sqrt(static_cast<float>(std::max<int64_t>(1, out.numel())));
             total_g2 += node.diag.grad_norm * node.diag.grad_norm;
         }
@@ -287,11 +521,77 @@ DiagnosticSummary CPUEngine::run_diagnostics(ComputeGraph& graph, int seed) {
             }
             node.diag.dead_ratio = static_cast<float>(dead) / std::max<int64_t>(1, out.numel());
         }
+        else if (node.op == OpType::RMSNorm) {
+            int64_t D = cur.shape.back();
+            int64_t rows = cur.numel() / std::max<int64_t>(1, D);
+            float eps = get_float_param(node, "eps", 1e-6f);
+            out.shape = cur.shape;
+            out.data.resize(cur.data.size());
+            for (int64_t r = 0; r < rows; ++r) {
+                const float* src = cur.data.data() + r * D;
+                float* dst = out.data.data() + r * D;
+                float ms = 0.0f;
+                for (int64_t d = 0; d < D; ++d) ms += src[d] * src[d];
+                float inv_rms = 1.0f / std::sqrt(ms / static_cast<float>(D) + eps);
+                for (int64_t d = 0; d < D; ++d) dst[d] = src[d] * inv_rms;
+            }
+        }
         else if (node.op == OpType::GELU) {
             constexpr float c = 0.7978845608f;
             for (auto& v : out.data) {
                 v = 0.5f * v * (1.0f + std::tanh(c * (v + 0.044715f * v * v * v)));
             }
+        }
+        else if (node.op == OpType::SiLU) {
+            for (auto& v : out.data) {
+                v = v / (1.0f + std::exp(-v));
+            }
+        }
+        else if (node.op == OpType::SwiGLU) {
+            int64_t in_f = cur.shape.back();
+            int64_t hid_f = get_int_param(node, "hidden_features", static_cast<int>(in_f * 4));
+            int64_t out_f = get_int_param(node, "out_features", static_cast<int>(in_f));
+            int64_t rows = cur.numel() / std::max<int64_t>(1, in_f);
+
+            float s1 = get_float_param(node, "init_scale", std::sqrt(2.0f / static_cast<float>(std::max<int64_t>(1, in_f))));
+            float s2 = get_float_param(node, "init_scale", std::sqrt(2.0f / static_cast<float>(std::max<int64_t>(1, hid_f))));
+            auto Wg = randn({in_f, hid_f}, rng, s1);
+            auto Wu = randn({in_f, hid_f}, rng, s1);
+            auto Wd = randn({hid_f, out_f}, rng, s2);
+
+            std::vector<float> gate(static_cast<size_t>(rows * hid_f));
+            std::vector<float> up(static_cast<size_t>(rows * hid_f));
+            matmul_2d(cur.data.data(), Wg.data.data(), gate.data(), rows, in_f, hid_f);
+            matmul_2d(cur.data.data(), Wu.data.data(), up.data(), rows, in_f, hid_f);
+            for (size_t i = 0; i < gate.size(); ++i) {
+                float gv = gate[i];
+                gate[i] = (gv / (1.0f + std::exp(-gv))) * up[i];
+            }
+
+            out.shape = cur.shape;
+            out.shape.back() = out_f;
+            out.data.resize(static_cast<size_t>(rows * out_f));
+            matmul_2d(gate.data(), Wd.data.data(), out.data.data(), rows, hid_f, out_f);
+
+            float g1 = (l2_norm(cur.data) * std::sqrt(l2_norm(Wg.data) * l2_norm(Wg.data) + l2_norm(Wu.data) * l2_norm(Wu.data))) /
+                       std::sqrt(static_cast<float>(std::max<int64_t>(1, rows * hid_f)));
+            float g2 = (l2_norm(gate) * l2_norm(Wd.data)) /
+                       std::sqrt(static_cast<float>(std::max<int64_t>(1, rows * out_f)));
+            node.diag.grad_norm = std::sqrt(g1 * g1 + g2 * g2);
+            total_g2 += node.diag.grad_norm * node.diag.grad_norm;
+        }
+        else if (node.op == OpType::RoPE) {
+            if (cur.shape.size() == 3) {
+                int heads = get_int_param(node, "num_heads", 1);
+                float theta = get_float_param(node, "rope_theta", 10000.0f);
+                apply_rope_3d(out.data, cur.shape[0], cur.shape[1], cur.shape[2], heads, theta);
+            }
+        }
+        else if (node.op == OpType::CyclicShift) {
+            int shift = get_int_param(node, "shift_size", 0);
+            int H_h = get_int_param(node, "H", 0);
+            int W_h = get_int_param(node, "W", 0);
+            out = apply_cyclic_shift(cur, shift, H_h, W_h);
         }
         else if (node.op == OpType::Add) {
             for (size_t k = 1; k < node.inputs.size(); ++k) {
@@ -313,17 +613,29 @@ DiagnosticSummary CPUEngine::run_diagnostics(ComputeGraph& graph, int seed) {
             int64_t Seq = cur.shape[1];
             int64_t D = cur.shape[2];
             int heads = get_int_param(node, "num_heads", 4);
+            int shift = get_int_param(node, "shift_size", 0);
+            int use_rpb = get_int_param(node, "use_rpb", 0);
+            int use_rope = get_int_param(node, "use_rope", 0);
+            float theta = get_float_param(node, "rope_theta", 10000.0f);
             float init_scale = get_float_param(node, "init_scale", std::sqrt(1.0f / static_cast<float>(D)));
             float scale = get_float_param(node, "attn_scale", 1.0f / std::sqrt(static_cast<float>(D / std::max(1, heads))));
+
+            CpuTensor x_in_attn = (shift != 0) ? apply_cyclic_shift(cur, shift, 0, 0) : cur;
 
             auto Wq = randn({D, D}, rng, init_scale);
             auto Wk = randn({D, D}, rng, init_scale);
             auto Wv = randn({D, D}, rng, init_scale);
+            auto rpb = use_rpb ? randn({Seq, Seq}, rng, 0.02f) : CpuTensor{};
 
             std::vector<float> Q(Seq * D), K(Seq * D), V(Seq * D);
-            matmul_2d(cur.data.data(), Wq.data.data(), Q.data(), Seq, D, D);
-            matmul_2d(cur.data.data(), Wk.data.data(), K.data(), Seq, D, D);
-            matmul_2d(cur.data.data(), Wv.data.data(), V.data(), Seq, D, D);
+            matmul_2d(x_in_attn.data.data(), Wq.data.data(), Q.data(), Seq, D, D);
+            matmul_2d(x_in_attn.data.data(), Wk.data.data(), K.data(), Seq, D, D);
+            matmul_2d(x_in_attn.data.data(), Wv.data.data(), V.data(), Seq, D, D);
+
+            if (use_rope != 0) {
+                apply_rope_3d(Q, 1, Seq, D, heads, theta);
+                apply_rope_3d(K, 1, Seq, D, heads, theta);
+            }
 
             std::vector<float> attn(Seq * Seq, 0.0f);
             double ent_sum = 0.0;
@@ -332,7 +644,7 @@ DiagnosticSummary CPUEngine::run_diagnostics(ComputeGraph& graph, int seed) {
                 for (int64_t j = 0; j < Seq; ++j) {
                     float dot = 0.0f;
                     for (int64_t d = 0; d < D; ++d) dot += Q[i * D + d] * K[j * D + d];
-                    float val = dot * scale;
+                    float val = dot * scale + (use_rpb ? rpb.data[i * Seq + j] : 0.0f);
                     attn[i * Seq + j] = val;
                     if (val > max_logit) max_logit = val;
                 }
@@ -351,6 +663,9 @@ DiagnosticSummary CPUEngine::run_diagnostics(ComputeGraph& graph, int seed) {
             out.shape = cur.shape;
             out.data.resize(Seq * D);
             matmul_2d(attn.data(), V.data(), out.data.data(), Seq, Seq, D);
+            if (shift != 0) {
+                out = apply_cyclic_shift(out, -shift, 0, 0);
+            }
 
             float norm_ent = static_cast<float>((ent_sum / Seq) / std::log(static_cast<double>(std::max<int64_t>(2, Seq))));
             node.diag.attn_entropy_norm = norm_ent;

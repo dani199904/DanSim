@@ -19,11 +19,18 @@ jobs:
 
       - name: Build macOS .pkg installer
         env:
-          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.5.0' }}
+          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.6.0' }}
         run: |
           VER="${DANSIM_VERSION#v}"
           chmod +x packaging/build_pkg.sh
           DANSIM_VERSION="$VER" ./packaging/build_pkg.sh
+
+      - name: Smoke-test v0.6.0 ops (Metal + CPU)
+        run: |
+          for f in examples/convnext_unet_v060.json examples/swin_stage_v060.json examples/mini_llama_v060.json; do
+            ./build_macos/dansim --backend=cpu --json "$f" > /dev/null
+            ./build_macos/dansim --backend=auto --json "$f" > /dev/null
+          done
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
@@ -40,11 +47,17 @@ jobs:
 
       - name: Build Linux .deb and .tar.gz
         env:
-          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.5.0' }}
+          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.6.0' }}
         run: |
           VER="${DANSIM_VERSION#v}"
           chmod +x packaging/build_linux.sh
           DANSIM_VERSION="$VER" ./packaging/build_linux.sh
+
+      - name: Smoke-test v0.6.0 ops (Linux CPU)
+        run: |
+          for f in examples/convnext_unet_v060.json examples/swin_stage_v060.json examples/mini_llama_v060.json; do
+            ./build_linux/dansim --backend=cpu --json "$f" > /dev/null
+          done
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
@@ -66,10 +79,20 @@ jobs:
           cmake -S . -B build_win -DCMAKE_BUILD_TYPE=Release -DDANSIM_ENABLE_MLX=OFF
           cmake --build build_win --config Release --parallel
 
-      - name: Build Windows Installer (Inno Setup)
+      - name: Smoke-test v0.6.0 ops (Windows CPU)
         shell: cmd
         run: |
-          iscc packaging\windows_installer.iss
+          build_win\Release\dansim.exe --backend=cpu --json examples\convnext_unet_v060.json > NUL
+          build_win\Release\dansim.exe --backend=cpu --json examples\swin_stage_v060.json > NUL
+          build_win\Release\dansim.exe --backend=cpu --json examples\mini_llama_v060.json > NUL
+
+      - name: Build Windows Installer (Inno Setup)
+        env:
+          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.6.0' }}
+        shell: cmd
+        run: |
+          set VER=%DANSIM_VERSION:v=%
+          iscc /DMyAppVersion=%VER% packaging\windows_installer.iss
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4

@@ -1,0 +1,106 @@
+{
+  "model_name": "MiniLLaMABlock",
+  "input_shape": [
+    1,
+    32,
+    64
+  ],
+  "nodes": [
+    {
+      "id": "in_proj",
+      "op": "Linear",
+      "inputs": [
+        "input"
+      ],
+      "params": {
+        "out_features": 64
+      }
+    },
+    {
+      "id": "norm1",
+      "op": "RMSNorm",
+      "inputs": [
+        "in_proj"
+      ],
+      "params": {
+        "eps": 1e-06
+      }
+    },
+    {
+      "id": "attn",
+      "op": "WindowAttention",
+      "inputs": [
+        "norm1"
+      ],
+      "params": {
+        "num_heads": 4,
+        "use_rope": 1,
+        "rope_theta": 10000.0
+      }
+    },
+    {
+      "id": "fuse_add_1",
+      "op": "Add",
+      "inputs": [
+        "in_proj",
+        "attn"
+      ],
+      "params": {
+        "scale": 1.0
+      }
+    },
+    {
+      "id": "norm2",
+      "op": "RMSNorm",
+      "inputs": [
+        "fuse_add_1"
+      ],
+      "params": {
+        "eps": 1e-06
+      }
+    },
+    {
+      "id": "mlp",
+      "op": "SwiGLU",
+      "inputs": [
+        "norm2"
+      ],
+      "params": {
+        "hidden_features": 192,
+        "out_features": 64
+      }
+    },
+    {
+      "id": "fuse_add_2",
+      "op": "Add",
+      "inputs": [
+        "mlp",
+        "in_proj",
+        "attn"
+      ],
+      "params": {
+        "scale": 1.0
+      }
+    },
+    {
+      "id": "final_norm",
+      "op": "RMSNorm",
+      "inputs": [
+        "fuse_add_2"
+      ],
+      "params": {
+        "eps": 1e-06
+      }
+    },
+    {
+      "id": "lm_head",
+      "op": "Linear",
+      "inputs": [
+        "final_norm"
+      ],
+      "params": {
+        "out_features": 64
+      }
+    }
+  ]
+}

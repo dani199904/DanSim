@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Builds DanSim on Linux (x86_64 / arm64) and packages into .deb and .tar.gz
-VERSION="${DANSIM_VERSION:-0.5.1}"
+VERSION="${DANSIM_VERSION:-0.6.0}"
 ARCH="$(dpkg --print-architecture 2>/dev/null || uname -m)"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build_linux"
@@ -27,7 +27,7 @@ mkdir -p "${STAGE_DIR}/usr/share/applications"
 
 cp "${BUILD_DIR}/dansim" "${STAGE_DIR}/usr/local/bin/dansim"
 chmod +x "${STAGE_DIR}/usr/local/bin/dansim"
-cp "${ROOT_DIR}/python/dansim_bridge.py" "${STAGE_DIR}/usr/local/share/dansim/python/"
+cp "${ROOT_DIR}/python/"*.py "${STAGE_DIR}/usr/local/share/dansim/python/"
 cp "${ROOT_DIR}/examples/"* "${STAGE_DIR}/usr/local/share/dansim/examples/"
 cp "${ROOT_DIR}/ui/"* "${STAGE_DIR}/usr/local/share/dansim/ui/"
 
@@ -41,7 +41,7 @@ cat <<'EOF' > "${STAGE_DIR}/usr/share/applications/dansim.desktop"
 [Desktop Entry]
 Type=Application
 Name=DanSim Studio
-Comment=Training-Free Neural Architecture Simulator & Debugger by Danson Marketing
+Comment=Training-Free Neural Architecture Simulator & Explainable Debugger
 Exec=/usr/local/bin/dansim-studio
 Terminal=false
 Categories=Development;Science;
@@ -53,7 +53,7 @@ Version: ${VERSION}
 Section: devel
 Priority: optional
 Architecture: ${ARCH}
-Maintainer: Danial Ahmed (Danson Marketing)
+Maintainer: Danial Ahmed
 Depends: python3
 Description: Training-Free Neural Architecture Simulator & Explainable Debugger
  Native C++20 engine for symbolic FLOPs/memory analysis, signal propagation,
