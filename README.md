@@ -83,9 +83,9 @@ Grab the pre-built installer for your OS from **[Releases](https://github.com/da
 
 | Platform | Installer | Launch |
 | :--- | :--- | :--- |
-| **macOS (Apple Silicon)** | `DanSim-v0.7.0-macOS-arm64.pkg` | Run installer → open **DanSim** from `/Applications` (auto-opens Studio in browser) |
-| **Windows (64-bit)** | `DanSim-v0.7.0-Windows-Setup.exe` | Run setup → launch **DanSim Studio** from Desktop or Start Menu |
-| **Linux (Ubuntu/Debian)** | `DanSim-v0.7.0-Linux-amd64.deb` | `sudo dpkg -i DanSim-v0.7.0-Linux-amd64.deb` → run `dansim-studio` or launch from App Menu |
+| **macOS (Apple Silicon)** | `DanSim-v0.7.1-macOS-arm64.pkg` | Run installer → open **DanSim** from `/Applications` (auto-opens Studio in browser) |
+| **Windows (64-bit)** | `DanSim-v0.7.1-Windows-Setup.exe` | Run setup → launch **DanSim Studio** from Desktop or Start Menu |
+| **Linux (Ubuntu/Debian)** | `DanSim-v0.7.1-Linux-amd64.deb` | `sudo dpkg -i DanSim-v0.7.1-Linux-amd64.deb` → run `dansim-studio` or launch from App Menu |
 
 ---
 
@@ -134,6 +134,6 @@ cmake --build build -j
 ## Automated Cross-Platform Releases
 
 ```bash
-git tag v0.7.0
-git push origin v0.7.0
+git tag v0.7.1
+git push origin v0.7.1
 ```

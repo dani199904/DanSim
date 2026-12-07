@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${DANSIM_VERSION:-0.7.0}"
+VERSION="${DANSIM_VERSION:-0.7.1}"
 ARCH="$(uname -m)"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build_macos"
 STAGE_DIR="${ROOT_DIR}/build_pkg_stage"
+SCRIPTS_DIR="${ROOT_DIR}/build_pkg_scripts"
+COMP_PLIST="${ROOT_DIR}/build_pkg_components.plist"
 OUT_PKG="${ROOT_DIR}/DanSim-v${VERSION}-macOS-${ARCH}.pkg"
 
 MLX_FLAG="OFF"
@@ -23,13 +25,14 @@ cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" \
 cmake --build "${BUILD_DIR}" -j"$(sysctl -n hw.ncpu)"
 
 echo "[2/4] Staging CLI & shared assets..."
-rm -rf "${STAGE_DIR}"
+rm -rf "${STAGE_DIR}" "${SCRIPTS_DIR}" "${COMP_PLIST}"
 mkdir -p "${STAGE_DIR}/usr/local/bin"
 mkdir -p "${STAGE_DIR}/usr/local/share/dansim/python"
 mkdir -p "${STAGE_DIR}/usr/local/share/dansim/examples"
 mkdir -p "${STAGE_DIR}/usr/local/share/dansim/ui"
 mkdir -p "${STAGE_DIR}/Applications/DanSim.app/Contents/MacOS"
 mkdir -p "${STAGE_DIR}/Applications/DanSim.app/Contents/Resources"
+mkdir -p "${SCRIPTS_DIR}"
 
 cp "${BUILD_DIR}/dansim" "${STAGE_DIR}/usr/local/bin/dansim"
 chmod +x "${STAGE_DIR}/usr/local/bin/dansim"
@@ -44,8 +47,8 @@ else
 fi
 
 cp "${ROOT_DIR}/python/"*.py "${STAGE_DIR}/usr/local/share/dansim/python/"
-cp "${ROOT_DIR}/examples/"* "${STAGE_DIR}/usr/local/share/dansim/examples/"
-cp "${ROOT_DIR}/ui/"* "${STAGE_DIR}/usr/local/share/dansim/ui/"
+cp "${ROOT_DIR}/examples/"*.json "${STAGE_DIR}/usr/local/share/dansim/examples/"
+cp "${ROOT_DIR}/ui/"*.py "${ROOT_DIR}/ui/"*.html "${STAGE_DIR}/usr/local/share/dansim/ui/"
 
 if [[ -f "${ROOT_DIR}/packaging/AppIcon.icns" ]]; then
     echo "[Info] Bundling App Icon..."
@@ -116,13 +119,56 @@ nohup "$PYTHON_BIN" /usr/local/share/dansim/ui/server.py >"$LOG_FILE" 2>&1 &
 LAUNCHER
 chmod +x "${STAGE_DIR}/Applications/DanSim.app/Contents/MacOS/DanSimLauncher"
 
-echo "[4/4] Packaging native macOS installer: ${OUT_PKG}..."
+echo "[4/4] Packaging non-relocatable macOS installer: ${OUT_PKG}..."
+cat <<'PREINSTALL' > "${SCRIPTS_DIR}/preinstall"
+#!/usr/bin/env bash
+set -e
+# Stop any running DanSim Studio instance before replacing files
+pkill -f "/usr/local/share/dansim/ui/server.py" >/dev/null 2>&1 || true
+lsof -ti :8765 | xargs kill -9 >/dev/null 2>&1 || true
+
+# Clean previous app bundle, stale shared assets, and legacy pre-v0.6.0 receipt
+rm -rf "/Applications/DanSim.app" "/usr/local/share/dansim"
+pkgutil --forget "uk.co.dansonmarketing.dansim" >/dev/null 2>&1 || true
+exit 0
+PREINSTALL
+chmod 0755 "${SCRIPTS_DIR}/preinstall"
+
+cat <<'POSTINSTALL' > "${SCRIPTS_DIR}/postinstall"
+#!/usr/bin/env bash
+set -e
+# Refresh LaunchServices registration so Spotlight/Launchpad shows only the new version
+LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -x "${LSREG}" && -d "/Applications/DanSim.app" ]]; then
+    "${LSREG}" -f "/Applications/DanSim.app" >/dev/null 2>&1 || true
+fi
+exit 0
+POSTINSTALL
+chmod 0755 "${SCRIPTS_DIR}/postinstall"
+
+# Disable bundle relocation so macOS ALWAYS installs strictly to /Applications/DanSim.app
+pkgbuild --analyze --root "${STAGE_DIR}" "${COMP_PLIST}"
+python3 - "${COMP_PLIST}" <<'PYEOF'
+import plistlib, sys
+path = sys.argv[1]
+with open(path, "rb") as f:
+    data = plistlib.load(f)
+for item in data:
+    if isinstance(item, dict):
+        item["BundleIsRelocatable"] = False
+        item["BundleOverwriteAction"] = "upgrade"
+with open(path, "wb") as f:
+    plistlib.dump(data, f)
+PYEOF
+
 pkgbuild \
     --root "${STAGE_DIR}" \
+    --component-plist "${COMP_PLIST}" \
+    --scripts "${SCRIPTS_DIR}" \
     --identifier "dev.danialahmed.dansim" \
     --version "${VERSION}" \
     --install-location "/" \
     "${OUT_PKG}"
 
-rm -rf "${STAGE_DIR}"
+rm -rf "${STAGE_DIR}" "${SCRIPTS_DIR}" "${COMP_PLIST}"
 echo "Done! Created: ${OUT_PKG}"

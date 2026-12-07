@@ -19,7 +19,7 @@ jobs:
 
       - name: Build macOS .pkg installer
         env:
-          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.7.0' }}
+          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.7.1' }}
         run: |
           VER="${DANSIM_VERSION#v}"
           chmod +x packaging/build_pkg.sh
@@ -50,7 +50,7 @@ jobs:
 
       - name: Build Linux .deb and .tar.gz
         env:
-          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.7.0' }}
+          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.7.1' }}
         run: |
           VER="${DANSIM_VERSION#v}"
           chmod +x packaging/build_linux.sh
@@ -99,7 +99,7 @@ jobs:
 
       - name: Build Windows Installer (Inno Setup)
         env:
-          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.7.0' }}
+          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.7.1' }}
         shell: cmd
         run: |
           set VER=%DANSIM_VERSION:v=%
