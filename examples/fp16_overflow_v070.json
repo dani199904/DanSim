@@ -1,0 +1,34 @@
+{
+  "model_name": "FP16OverflowStress",
+  "input_shape": [
+    1,
+    16,
+    32
+  ],
+  "dtype": "fp16",
+  "hardware_preset": "rtx_4090",
+  "nodes": [
+    {
+      "id": "fc1",
+      "op": "Linear",
+      "inputs": [
+        "input"
+      ],
+      "params": {
+        "out_features": 32,
+        "init_scale": 100.0
+      }
+    },
+    {
+      "id": "fc2",
+      "op": "Linear",
+      "inputs": [
+        "fc1"
+      ],
+      "params": {
+        "out_features": 32,
+        "init_scale": 100.0
+      }
+    }
+  ]
+}

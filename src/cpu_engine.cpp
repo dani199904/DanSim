@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <unordered_map>
@@ -21,8 +23,9 @@ struct CpuTensor {
 
 int get_int_param(const Node& node, const std::string& key, int default_val) {
     auto it = node.params.find(key);
-    if (it != node.params.end() && std::holds_alternative<int>(it->second)) {
-        return std::get<int>(it->second);
+    if (it != node.params.end()) {
+        if (std::holds_alternative<int>(it->second)) return std::get<int>(it->second);
+        if (std::holds_alternative<float>(it->second)) return static_cast<int>(std::get<float>(it->second));
     }
     return default_val;
 }
@@ -42,6 +45,34 @@ std::string get_string_param(const Node& node, const std::string& key, const std
         return std::get<std::string>(it->second);
     }
     return default_val;
+}
+
+bool simulate_dtype(std::vector<float>& data, DType dt) {
+    bool overflow = false;
+    if (dt == DType::FP16) {
+        for (float& x : data) {
+            float ax = std::fabs(x);
+            if (!std::isfinite(x) || ax > 65504.0f) {
+                overflow = true;
+                x = std::copysign(std::numeric_limits<float>::infinity(), x);
+            } else if (ax < 6.0e-8f) {
+                x = 0.0f;
+            } else {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &x, sizeof(bits));
+                bits &= 0xFFFFE000u; // ~10-bit FP16 mantissa rounding
+                std::memcpy(&x, &bits, sizeof(x));
+            }
+        }
+    } else if (dt == DType::BF16) {
+        for (float& x : data) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &x, sizeof(bits));
+            bits &= 0xFFFF0000u; // 7-bit BF16 mantissa truncation
+            std::memcpy(&x, &bits, sizeof(x));
+        }
+    }
+    return overflow;
 }
 
 void apply_rope_3d(std::vector<float>& data, int64_t B, int64_t Seq, int64_t D, int num_heads, float theta) {
@@ -75,8 +106,8 @@ CpuTensor apply_cyclic_shift(const CpuTensor& cur, int shift, int H_hint, int W_
         int64_t N = cur.shape[0], C = cur.shape[1], H = cur.shape[2], W = cur.shape[3];
         int64_t kh = ((shift % H) + H) % H;
         int64_t kw = ((shift % W) + W) % W;
-        for (int64_t n = 0; n < N; ++n) {
-            for (int64_t c = 0; c < C; ++c) {
+        for (int64_t n = 0; n < N; ++n)
+            for (int64_t c = 0; c < C; ++c)
                 for (int64_t h = 0; h < H; ++h) {
                     int64_t sh = (h - kh + H) % H;
                     for (int64_t w = 0; w < W; ++w) {
@@ -84,8 +115,6 @@ CpuTensor apply_cyclic_shift(const CpuTensor& cur, int shift, int H_hint, int W_
                         out.data[((n * C + c) * H + h) * W + w] = cur.data[((n * C + c) * H + sh) * W + sw];
                     }
                 }
-            }
-        }
         return out;
     }
     if (cur.shape.size() == 3) {
@@ -98,7 +127,7 @@ CpuTensor apply_cyclic_shift(const CpuTensor& cur, int shift, int H_hint, int W_
         if (H > 1 && W > 1 && H * W == Seq) {
             int64_t kh = ((shift % H) + H) % H;
             int64_t kw = ((shift % W) + W) % W;
-            for (int64_t b = 0; b < B; ++b) {
+            for (int64_t b = 0; b < B; ++b)
                 for (int64_t h = 0; h < H; ++h) {
                     int64_t sh = (h - kh + H) % H;
                     for (int64_t w = 0; w < W; ++w) {
@@ -108,18 +137,16 @@ CpuTensor apply_cyclic_shift(const CpuTensor& cur, int shift, int H_hint, int W_
                         std::copy(src, src + C, dst);
                     }
                 }
-            }
             return out;
         }
         int64_t ks = ((shift % Seq) + Seq) % Seq;
-        for (int64_t b = 0; b < B; ++b) {
+        for (int64_t b = 0; b < B; ++b)
             for (int64_t t = 0; t < Seq; ++t) {
                 int64_t st = (t - ks + Seq) % Seq;
                 const float* src = cur.data.data() + (b * Seq + st) * C;
                 float* dst = out.data.data() + (b * Seq + t) * C;
                 std::copy(src, src + C, dst);
             }
-        }
         return out;
     }
     return cur;
@@ -136,10 +163,16 @@ CpuTensor randn(const std::vector<int64_t>& shape, std::mt19937& rng, float scal
     return t;
 }
 
-void compute_mean_var(const std::vector<float>& v, float& mean, float& var) {
-    if (v.empty()) { mean = 0.0f; var = 0.0f; return; }
+void compute_stats(const std::vector<float>& v, float& mean, float& var, float& max_abs) {
+    if (v.empty()) { mean = 0.0f; var = 0.0f; max_abs = 0.0f; return; }
     double sum = 0.0;
-    for (float x : v) sum += x;
+    float ma = 0.0f;
+    for (float x : v) {
+        sum += x;
+        float ax = std::fabs(x);
+        if (std::isnan(ax) || ax > ma) ma = ax;
+    }
+    max_abs = ma;
     mean = static_cast<float>(sum / v.size());
     double sq = 0.0;
     for (float x : v) {
@@ -301,6 +334,93 @@ DiagnosticSummary CPUEngine::run_diagnostics(ComputeGraph& graph, int seed) {
                                   std::sqrt(static_cast<float>(std::max<int64_t>(1, out.numel())));
             total_g2 += node.diag.grad_norm * node.diag.grad_norm;
         }
+        else if (node.op == OpType::MaxPool2D || node.op == OpType::AvgPool2D) {
+            if (cur.shape.size() == 4) {
+                int64_t N = cur.shape[0], C = cur.shape[1], H_in = cur.shape[2], W_in = cur.shape[3];
+                int K = std::max(1, get_int_param(node, "kernel_size", 2));
+                int S = std::max(1, get_int_param(node, "stride", K));
+                int P = std::max(0, get_int_param(node, "padding", 0));
+                int64_t H_out = std::max<int64_t>(1, (H_in + 2 * P - K) / S + 1);
+                int64_t W_out = std::max<int64_t>(1, (W_in + 2 * P - K) / S + 1);
+                bool is_max = (node.op == OpType::MaxPool2D);
+                out.shape = {N, C, H_out, W_out};
+                out.data.assign(static_cast<size_t>(N * C * H_out * W_out), 0.0f);
+
+                for (int64_t n = 0; n < N; ++n) {
+                    for (int64_t c = 0; c < C; ++c) {
+                        for (int64_t oh = 0; oh < H_out; ++oh) {
+                            for (int64_t ow = 0; ow < W_out; ++ow) {
+                                float val = is_max ? -1e30f : 0.0f;
+                                for (int kh = 0; kh < K; ++kh) {
+                                    int64_t ih = oh * S - P + kh;
+                                    if (ih < 0 || ih >= H_in) continue;
+                                    for (int kw = 0; kw < K; ++kw) {
+                                        int64_t iw = ow * S - P + kw;
+                                        if (iw < 0 || iw >= W_in) continue;
+                                        float x_val = cur.data[((n * C + c) * H_in + ih) * W_in + iw];
+                                        if (is_max) val = std::max(val, x_val);
+                                        else val += x_val;
+                                    }
+                                }
+                                out.data[((n * C + c) * H_out + oh) * W_out + ow] = is_max ? val : (val / static_cast<float>(K * K));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        else if (node.op == OpType::Upsample) {
+            if (cur.shape.size() == 4) {
+                int64_t N = cur.shape[0], C = cur.shape[1], H_in = cur.shape[2], W_in = cur.shape[3];
+                float sf = get_float_param(node, "scale_factor", 2.0f);
+                int64_t H_out = std::max<int64_t>(1, std::min<int64_t>(64, static_cast<int64_t>(std::round(H_in * sf))));
+                int64_t W_out = std::max<int64_t>(1, std::min<int64_t>(64, static_cast<int64_t>(std::round(W_in * sf))));
+                std::string mode = get_string_param(node, "mode", "nearest");
+                out.shape = {N, C, H_out, W_out};
+                out.data.resize(static_cast<size_t>(N * C * H_out * W_out));
+                for (int64_t n = 0; n < N; ++n) {
+                    for (int64_t c = 0; c < C; ++c) {
+                        for (int64_t oh = 0; oh < H_out; ++oh) {
+                            float fh = (mode == "bilinear" && H_out > 1) ? (static_cast<float>(oh) * (H_in - 1) / (H_out - 1)) : (static_cast<float>(oh * H_in) / H_out);
+                            int64_t h0 = std::clamp<int64_t>(static_cast<int64_t>(std::floor(fh)), 0, H_in - 1);
+                            int64_t h1 = std::min(h0 + 1, H_in - 1);
+                            float wy = (mode == "bilinear") ? (fh - h0) : 0.0f;
+                            for (int64_t ow = 0; ow < W_out; ++ow) {
+                                float fw = (mode == "bilinear" && W_out > 1) ? (static_cast<float>(ow) * (W_in - 1) / (W_out - 1)) : (static_cast<float>(ow * W_in) / W_out);
+                                int64_t w0 = std::clamp<int64_t>(static_cast<int64_t>(std::floor(fw)), 0, W_in - 1);
+                                int64_t w1 = std::min(w0 + 1, W_in - 1);
+                                float wx = (mode == "bilinear") ? (fw - w0) : 0.0f;
+                                float v00 = cur.data[((n * C + c) * H_in + h0) * W_in + w0];
+                                float v01 = cur.data[((n * C + c) * H_in + h0) * W_in + w1];
+                                float v10 = cur.data[((n * C + c) * H_in + h1) * W_in + w0];
+                                float v11 = cur.data[((n * C + c) * H_in + h1) * W_in + w1];
+                                float top = v00 * (1.0f - wx) + v01 * wx;
+                                float bot = v10 * (1.0f - wx) + v11 * wx;
+                                out.data[((n * C + c) * H_out + oh) * W_out + ow] = top * (1.0f - wy) + bot * wy;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        else if (node.op == OpType::Embedding) {
+            int64_t V = std::max(1, get_int_param(node, "num_embeddings", 32000));
+            int64_t V_sim = std::min<int64_t>(V, 4096);
+            int64_t D = std::max(1, get_int_param(node, "embedding_dim", 128));
+            float init_scale = get_float_param(node, "init_scale", 1.0f);
+            auto W = randn({V_sim, D}, rng, init_scale);
+            int64_t n_tok = cur.numel();
+            out.shape = cur.shape;
+            out.shape.push_back(D);
+            out.data.resize(static_cast<size_t>(n_tok * D));
+            std::uniform_int_distribution<int64_t> dist(0, V_sim - 1);
+            for (int64_t t = 0; t < n_tok; ++t) {
+                int64_t id = dist(rng);
+                std::copy(W.data.data() + id * D, W.data.data() + (id + 1) * D, out.data.data() + t * D);
+            }
+            node.diag.grad_norm = l2_norm(out.data) / std::sqrt(static_cast<float>(std::max<int64_t>(1, out.numel())));
+            total_g2 += node.diag.grad_norm * node.diag.grad_norm;
+        }
         else if (node.op == OpType::PatchMerging) {
             std::string layout = get_string_param(node, "layout", "NCHW");
             bool was_3d = (cur.shape.size() == 3);
@@ -388,7 +508,6 @@ DiagnosticSummary CPUEngine::run_diagnostics(ComputeGraph& graph, int seed) {
             total_g2 += node.diag.grad_norm * node.diag.grad_norm;
         }
         else if (node.op == OpType::Concat) {
-            // Concat along axis 1 (channel concat for 4D [N, C, H, W] or seq concat for 3D [B, Seq, D])
             int64_t N = cur.shape[0];
             int64_t sum_c = 0;
             for (const auto& inp : node.inputs) sum_c += acts.at(inp).shape[1];
@@ -408,42 +527,52 @@ DiagnosticSummary CPUEngine::run_diagnostics(ComputeGraph& graph, int seed) {
                 }
             }
         }
+        else if (node.op == OpType::Mul) {
+            for (size_t k = 1; k < node.inputs.size(); ++k) {
+                const auto& rhs = acts.at(node.inputs[k]);
+                if (out.shape.size() == 4 && rhs.shape.size() == 2 && out.shape[0] == rhs.shape[0] && out.shape[1] == rhs.shape[1]) {
+                    int64_t N = out.shape[0], C = out.shape[1], hw = out.shape[2] * out.shape[3];
+                    for (int64_t n = 0; n < N; ++n)
+                        for (int64_t c = 0; c < C; ++c) {
+                            float g = rhs.data[n * C + c];
+                            float* ptr = out.data.data() + (n * C + c) * hw;
+                            for (int64_t s = 0; s < hw; ++s) ptr[s] *= g;
+                        }
+                } else {
+                    size_t len = std::min(out.data.size(), rhs.data.size());
+                    for (size_t i = 0; i < len; ++i) out.data[i] *= rhs.data[i];
+                }
+            }
+        }
         else if (node.op == OpType::FlattenToTokens) {
-            // [N, C, H, W] -> [N, Seq, C] where Seq = min(H*W, 64) on CPU
             if (cur.shape.size() == 4) {
                 int64_t N = cur.shape[0], C = cur.shape[1], H = cur.shape[2], W = cur.shape[3];
                 int64_t hw = H * W;
                 int64_t seq = std::min<int64_t>(hw, 64);
                 out.shape = {N, seq, C};
                 out.data.resize(static_cast<size_t>(N * seq * C));
-                for (int64_t n = 0; n < N; ++n) {
-                    for (int64_t s = 0; s < seq; ++s) {
-                        for (int64_t c = 0; c < C; ++c) {
+                for (int64_t n = 0; n < N; ++n)
+                    for (int64_t s = 0; s < seq; ++s)
+                        for (int64_t c = 0; c < C; ++c)
                             out.data[(n * seq + s) * C + c] = cur.data[(n * C + c) * hw + s];
-                        }
-                    }
-                }
             }
         }
         else if (node.op == OpType::GlobalAvgPool) {
-            // [N, C, H, W] -> [N, C]
             if (cur.shape.size() == 4) {
                 int64_t N = cur.shape[0], C = cur.shape[1], H = cur.shape[2], W = cur.shape[3];
                 int64_t hw = std::max<int64_t>(1, H * W);
                 out.shape = {N, C};
                 out.data.assign(static_cast<size_t>(N * C), 0.0f);
-                for (int64_t n = 0; n < N; ++n) {
+                for (int64_t n = 0; n < N; ++n)
                     for (int64_t c = 0; c < C; ++c) {
                         double sum = 0.0;
                         const float* ptr = cur.data.data() + (n * C + c) * hw;
                         for (int64_t s = 0; s < hw; ++s) sum += ptr[s];
                         out.data[n * C + c] = static_cast<float>(sum / hw);
                     }
-                }
             }
         }
         else if (node.op == OpType::TokenSelect) {
-            // [B, Seq, D] -> [B, D] (selects token 0 / CLS token)
             if (cur.shape.size() == 3) {
                 int64_t B = cur.shape[0], Seq = cur.shape[1], D = cur.shape[2];
                 out.shape = {B, D};
@@ -477,6 +606,31 @@ DiagnosticSummary CPUEngine::run_diagnostics(ComputeGraph& graph, int seed) {
                     const float* src = cur.data.data() + (n * C + c) * spatial;
                     float* dst = out.data.data() + (n * C + c) * spatial;
                     for (int64_t s = 0; s < spatial; ++s) dst[s] = (src[s] - mean) * inv_std;
+                }
+            }
+        }
+        else if (node.op == OpType::GroupNorm) {
+            float eps = get_float_param(node, "eps", 1e-5f);
+            if (cur.shape.size() == 4) {
+                int64_t N = cur.shape[0], C = cur.shape[1], hw = cur.shape[2] * cur.shape[3];
+                int64_t G = std::clamp<int64_t>(get_int_param(node, "num_groups", 8), 1, C);
+                while (G > 1 && (C % G != 0)) --G;
+                int64_t cpg = C / G;
+                int64_t grp_size = cpg * hw;
+                out.shape = cur.shape;
+                out.data.resize(cur.data.size());
+                for (int64_t n = 0; n < N; ++n) {
+                    for (int64_t g = 0; g < G; ++g) {
+                        const float* src = cur.data.data() + (n * C + g * cpg) * hw;
+                        float* dst = out.data.data() + (n * C + g * cpg) * hw;
+                        double sum = 0.0;
+                        for (int64_t i = 0; i < grp_size; ++i) sum += src[i];
+                        float mean = static_cast<float>(sum / std::max<int64_t>(1, grp_size));
+                        double sq = 0.0;
+                        for (int64_t i = 0; i < grp_size; ++i) { float d = src[i] - mean; sq += d * d; }
+                        float inv_std = 1.0f / std::sqrt(static_cast<float>(sq / std::max<int64_t>(1, grp_size)) + eps);
+                        for (int64_t i = 0; i < grp_size; ++i) dst[i] = (src[i] - mean) * inv_std;
+                    }
                 }
             }
         }
@@ -603,91 +757,125 @@ DiagnosticSummary CPUEngine::run_diagnostics(ComputeGraph& graph, int seed) {
                 const auto& b = acts.at(node.inputs[1]);
                 node.diag.residual_ratio = l2_norm(cur.data) / (l2_norm(b.data) + 1e-6f);
             }
-            // Optional average scaling (e.g. (a + b + c) / 3)
             float scale = get_float_param(node, "scale", 1.0f);
             if (scale != 1.0f) {
                 for (auto& v : out.data) v *= scale;
             }
         }
         else if (node.op == OpType::WindowAttention) {
-            int64_t Seq = cur.shape[1];
-            int64_t D = cur.shape[2];
-            int heads = get_int_param(node, "num_heads", 4);
+            int64_t B = cur.shape[0], Seq = cur.shape[1], D = cur.shape[2];
+            int req_heads = std::max(1, get_int_param(node, "num_heads", 4));
+            int64_t H = (D % req_heads == 0) ? req_heads : 1;
+            int64_t head_dim = D / H;
+            int req_kv = std::clamp(get_int_param(node, "num_kv_heads", static_cast<int>(H)), 1, static_cast<int>(H));
+            int64_t H_kv = (H % req_kv == 0) ? req_kv : H;
+            int64_t kv_dim = H_kv * head_dim;
+            int64_t rep = H / H_kv;
+
             int shift = get_int_param(node, "shift_size", 0);
+            int win = get_int_param(node, "window_size", 0);
+            int is_causal = get_int_param(node, "is_causal", 0);
             int use_rpb = get_int_param(node, "use_rpb", 0);
             int use_rope = get_int_param(node, "use_rope", 0);
             float theta = get_float_param(node, "rope_theta", 10000.0f);
             float init_scale = get_float_param(node, "init_scale", std::sqrt(1.0f / static_cast<float>(D)));
-            float scale = get_float_param(node, "attn_scale", 1.0f / std::sqrt(static_cast<float>(D / std::max(1, heads))));
+            float scale = get_float_param(node, "attn_scale", 1.0f / std::sqrt(static_cast<float>(head_dim)));
 
             CpuTensor x_in_attn = (shift != 0) ? apply_cyclic_shift(cur, shift, 0, 0) : cur;
+            int64_t T = (win > 0 && static_cast<int64_t>(win) * win < Seq && Seq % (win * win) == 0) ? (static_cast<int64_t>(win) * win) : Seq;
+            int64_t n_win = Seq / T;
 
             auto Wq = randn({D, D}, rng, init_scale);
-            auto Wk = randn({D, D}, rng, init_scale);
-            auto Wv = randn({D, D}, rng, init_scale);
-            auto rpb = use_rpb ? randn({Seq, Seq}, rng, 0.02f) : CpuTensor{};
+            auto Wk = randn({D, kv_dim}, rng, init_scale);
+            auto Wv = randn({D, kv_dim}, rng, init_scale);
+            auto Wo = randn({D, D}, rng, init_scale);
+            auto rpb = use_rpb ? randn({H, T, T}, rng, 0.02f) : CpuTensor{};
 
-            std::vector<float> Q(Seq * D), K(Seq * D), V(Seq * D);
-            matmul_2d(x_in_attn.data.data(), Wq.data.data(), Q.data(), Seq, D, D);
-            matmul_2d(x_in_attn.data.data(), Wk.data.data(), K.data(), Seq, D, D);
-            matmul_2d(x_in_attn.data.data(), Wv.data.data(), V.data(), Seq, D, D);
+            std::vector<float> Q(static_cast<size_t>(B * Seq * D));
+            std::vector<float> K(static_cast<size_t>(B * Seq * kv_dim));
+            std::vector<float> V(static_cast<size_t>(B * Seq * kv_dim));
+            matmul_2d(x_in_attn.data.data(), Wq.data.data(), Q.data(), B * Seq, D, D);
+            matmul_2d(x_in_attn.data.data(), Wk.data.data(), K.data(), B * Seq, D, kv_dim);
+            matmul_2d(x_in_attn.data.data(), Wv.data.data(), V.data(), B * Seq, D, kv_dim);
 
             if (use_rope != 0) {
-                apply_rope_3d(Q, 1, Seq, D, heads, theta);
-                apply_rope_3d(K, 1, Seq, D, heads, theta);
+                apply_rope_3d(Q, B * n_win, T, D, static_cast<int>(H), theta);
+                apply_rope_3d(K, B * n_win, T, kv_dim, static_cast<int>(H_kv), theta);
             }
 
-            std::vector<float> attn(Seq * Seq, 0.0f);
-            double ent_sum = 0.0;
-            for (int64_t i = 0; i < Seq; ++i) {
-                float max_logit = -1e30f;
-                for (int64_t j = 0; j < Seq; ++j) {
-                    float dot = 0.0f;
-                    for (int64_t d = 0; d < D; ++d) dot += Q[i * D + d] * K[j * D + d];
-                    float val = dot * scale + (use_rpb ? rpb.data[i * Seq + j] : 0.0f);
-                    attn[i * Seq + j] = val;
-                    if (val > max_logit) max_logit = val;
-                }
-                double exp_sum = 0.0;
-                for (int64_t j = 0; j < Seq; ++j) {
-                    attn[i * Seq + j] = std::exp(attn[i * Seq + j] - max_logit);
-                    exp_sum += attn[i * Seq + j];
-                }
-                for (int64_t j = 0; j < Seq; ++j) {
-                    float p = static_cast<float>(attn[i * Seq + j] / (exp_sum + 1e-9));
-                    attn[i * Seq + j] = p;
-                    ent_sum -= p * std::log(p + 1e-9f);
+            std::vector<float> ctx(static_cast<size_t>(B * Seq * D), 0.0f);
+            double norm_ent_sum = 0.0;
+            int64_t norm_ent_cnt = 0;
+
+            for (int64_t b = 0; b < B; ++b) {
+                for (int64_t w_idx = 0; w_idx < n_win; ++w_idx) {
+                    int64_t tok_base = (b * n_win + w_idx) * T;
+                    for (int64_t h = 0; h < H; ++h) {
+                        int64_t kvh = h / rep;
+                        std::vector<float> probs(static_cast<size_t>(T), 0.0f);
+                        for (int64_t i = 0; i < T; ++i) {
+                            const float* qi = Q.data() + (tok_base + i) * D + h * head_dim;
+                            int64_t j_max = (is_causal != 0) ? (i + 1) : T;
+                            float max_logit = -1e30f;
+                            for (int64_t j = 0; j < j_max; ++j) {
+                                const float* kj = K.data() + (tok_base + j) * kv_dim + kvh * head_dim;
+                                float dot = 0.0f;
+                                for (int64_t d = 0; d < head_dim; ++d) dot += qi[d] * kj[d];
+                                float val = dot * scale + (use_rpb ? rpb.data[(h * T + i) * T + j] : 0.0f);
+                                probs[static_cast<size_t>(j)] = val;
+                                if (val > max_logit) max_logit = val;
+                            }
+                            double exp_sum = 0.0;
+                            for (int64_t j = 0; j < j_max; ++j) {
+                                probs[static_cast<size_t>(j)] = std::exp(probs[static_cast<size_t>(j)] - max_logit);
+                                exp_sum += probs[static_cast<size_t>(j)];
+                            }
+                            double row_ent = 0.0;
+                            float* dst = ctx.data() + (tok_base + i) * D + h * head_dim;
+                            for (int64_t j = 0; j < j_max; ++j) {
+                                float p = static_cast<float>(probs[static_cast<size_t>(j)] / (exp_sum + 1e-9));
+                                row_ent -= p * std::log(p + 1e-9f);
+                                const float* vj = V.data() + (tok_base + j) * kv_dim + kvh * head_dim;
+                                for (int64_t d = 0; d < head_dim; ++d) dst[d] += p * vj[d];
+                            }
+                            if (is_causal == 0 || i > 0) {
+                                double denom = std::log(static_cast<double>(std::max<int64_t>(2, j_max)));
+                                norm_ent_sum += row_ent / denom;
+                                norm_ent_cnt++;
+                            }
+                        }
+                    }
                 }
             }
 
             out.shape = cur.shape;
-            out.data.resize(Seq * D);
-            matmul_2d(attn.data(), V.data(), out.data.data(), Seq, Seq, D);
+            out.data.resize(static_cast<size_t>(B * Seq * D));
+            matmul_2d(ctx.data(), Wo.data.data(), out.data.data(), B * Seq, D, D);
             if (shift != 0) {
                 out = apply_cyclic_shift(out, -shift, 0, 0);
             }
 
-            float norm_ent = static_cast<float>((ent_sum / Seq) / std::log(static_cast<double>(std::max<int64_t>(2, Seq))));
+            float norm_ent = (norm_ent_cnt > 0) ? static_cast<float>(norm_ent_sum / norm_ent_cnt) : 1.0f;
             node.diag.attn_entropy_norm = norm_ent;
 
-            std::vector<float> norms(Seq, 0.0f);
+            std::vector<float> norms(static_cast<size_t>(Seq), 0.0f);
             for (int64_t i = 0; i < Seq; ++i) {
                 double sq = 0.0;
                 for (int64_t d = 0; d < D; ++d) sq += out.data[i * D + d] * out.data[i * D + d];
-                norms[i] = static_cast<float>(std::sqrt(sq) + 1e-6);
+                norms[static_cast<size_t>(i)] = static_cast<float>(std::sqrt(sq) + 1e-6);
             }
             double cos_sum = 0.0;
             for (int64_t i = 0; i < Seq; ++i) {
                 for (int64_t j = 0; j < Seq; ++j) {
                     double dot = 0.0;
                     for (int64_t d = 0; d < D; ++d) dot += out.data[i * D + d] * out.data[j * D + d];
-                    cos_sum += dot / (norms[i] * norms[j]);
+                    cos_sum += dot / (norms[static_cast<size_t>(i)] * norms[static_cast<size_t>(j)]);
                 }
             }
             node.diag.token_cos_sim = static_cast<float>(cos_sum / (Seq * Seq));
 
             float sat_factor = std::max(0.001f, norm_ent);
-            node.diag.grad_norm = sat_factor * l2_norm(out.data) / std::sqrt(static_cast<float>(Seq * D));
+            node.diag.grad_norm = sat_factor * l2_norm(out.data) / std::sqrt(static_cast<float>(B * Seq * D));
             total_g2 += node.diag.grad_norm * node.diag.grad_norm;
 
             attn_entropy_sum += norm_ent;
@@ -695,7 +883,10 @@ DiagnosticSummary CPUEngine::run_diagnostics(ComputeGraph& graph, int seed) {
             summary.max_token_cos_sim = std::max(summary.max_token_cos_sim, node.diag.token_cos_sim);
         }
 
-        compute_mean_var(out.data, node.diag.act_mean, node.diag.act_var);
+        bool ovf = simulate_dtype(out.data, graph.dtype);
+        compute_stats(out.data, node.diag.act_mean, node.diag.act_var, node.diag.max_abs);
+        node.diag.fp16_overflow = (graph.dtype == DType::FP16) &&
+                                  (ovf || !std::isfinite(node.diag.max_abs) || node.diag.max_abs > 65504.0f || !std::isfinite(node.diag.act_var));
         node.diag.evaluated = true;
         acts[node.id] = std::move(out);
     }
@@ -740,8 +931,9 @@ void BackendFactory::print_diagnostics(const ComputeGraph& graph, const Diagnost
         std::string ent_str = (n.diag.attn_entropy_norm >= 0.0f) ? std::to_string(n.diag.attn_entropy_norm).substr(0, 5) : "-";
         std::string cos_str = (n.diag.token_cos_sim >= 0.0f) ? std::to_string(n.diag.token_cos_sim).substr(0, 5) : "-";
         std::string extra = "";
-        if (n.diag.dead_ratio > 0.0f) extra = "Dead: " + std::to_string(int(n.diag.dead_ratio * 100)) + "%";
-        if (n.diag.residual_ratio >= 0.0f) extra = "ResRatio: " + std::to_string(n.diag.residual_ratio).substr(0, 4);
+        if (n.diag.fp16_overflow) extra = "FP16-OVF!";
+        else if (n.diag.dead_ratio > 0.0f) extra = "Dead: " + std::to_string(int(n.diag.dead_ratio * 100)) + "%";
+        else if (n.diag.residual_ratio >= 0.0f) extra = "ResRatio: " + std::to_string(n.diag.residual_ratio).substr(0, 4);
 
         std::cout << std::left << std::setw(22) << n.id
                   << std::setw(12) << std::fixed << std::setprecision(3) << n.diag.act_var;

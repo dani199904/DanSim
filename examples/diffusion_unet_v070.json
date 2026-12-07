@@ -1,0 +1,165 @@
+{
+  "model_name": "DiffusionUNetBlock",
+  "input_shape": [
+    1,
+    3,
+    32,
+    32
+  ],
+  "dtype": "fp32",
+  "hardware_preset": "rtx_4090",
+  "nodes": [
+    {
+      "id": "conv_in",
+      "op": "Conv2D",
+      "inputs": [
+        "input"
+      ],
+      "params": {
+        "out_channels": 32,
+        "kernel_size": 3,
+        "stride": 1,
+        "padding": 1,
+        "groups": 1,
+        "dilation": 1
+      }
+    },
+    {
+      "id": "gn1",
+      "op": "GroupNorm",
+      "inputs": [
+        "conv_in"
+      ],
+      "params": {
+        "num_groups": 8,
+        "eps": 1e-05
+      }
+    },
+    {
+      "id": "act1",
+      "op": "SiLU",
+      "inputs": [
+        "gn1"
+      ]
+    },
+    {
+      "id": "down",
+      "op": "MaxPool2D",
+      "inputs": [
+        "act1"
+      ],
+      "params": {
+        "kernel_size": 2,
+        "stride": 2,
+        "padding": 0
+      }
+    },
+    {
+      "id": "mid_conv",
+      "op": "Conv2D",
+      "inputs": [
+        "down"
+      ],
+      "params": {
+        "out_channels": 32,
+        "kernel_size": 3,
+        "stride": 1,
+        "padding": 1,
+        "groups": 1,
+        "dilation": 1
+      }
+    },
+    {
+      "id": "gn2",
+      "op": "GroupNorm",
+      "inputs": [
+        "mid_conv"
+      ],
+      "params": {
+        "num_groups": 8,
+        "eps": 1e-05
+      }
+    },
+    {
+      "id": "se_pool",
+      "op": "GlobalAvgPool",
+      "inputs": [
+        "gn2"
+      ]
+    },
+    {
+      "id": "se_fc1",
+      "op": "Linear",
+      "inputs": [
+        "se_pool"
+      ],
+      "params": {
+        "out_features": 16
+      }
+    },
+    {
+      "id": "se_act",
+      "op": "SiLU",
+      "inputs": [
+        "se_fc1"
+      ]
+    },
+    {
+      "id": "se_fc2",
+      "op": "Linear",
+      "inputs": [
+        "se_act"
+      ],
+      "params": {
+        "out_features": 32
+      }
+    },
+    {
+      "id": "gate_mul_1",
+      "op": "Mul",
+      "inputs": [
+        "gn2",
+        "se_fc2"
+      ]
+    },
+    {
+      "id": "up",
+      "op": "Upsample",
+      "inputs": [
+        "gate_mul_1"
+      ],
+      "params": {
+        "mode": "bilinear",
+        "scale_factor": 2.0,
+        "out_h": 32,
+        "out_w": 32
+      }
+    },
+    {
+      "id": "fuse_add_2",
+      "op": "Add",
+      "inputs": [
+        "act1",
+        "up"
+      ],
+      "params": {
+        "scale": 1.0
+      }
+    },
+    {
+      "id": "conv_out",
+      "op": "Conv2D",
+      "inputs": [
+        "fuse_add_2"
+      ],
+      "params": {
+        "out_channels": 3,
+        "kernel_size": 1,
+        "stride": 1,
+        "padding": 0,
+        "groups": 1,
+        "dilation": 1
+      }
+    }
+  ]
+}

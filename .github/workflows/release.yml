@@ -19,18 +19,21 @@ jobs:
 
       - name: Build macOS .pkg installer
         env:
-          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.6.0' }}
+          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.7.0' }}
         run: |
           VER="${DANSIM_VERSION#v}"
           chmod +x packaging/build_pkg.sh
           DANSIM_VERSION="$VER" ./packaging/build_pkg.sh
 
-      - name: Smoke-test v0.6.0 ops (Metal + CPU)
+      - name: Smoke-test v0.6.0 & v0.7.0 ops (Metal + CPU + Precision + Diff)
         run: |
-          for f in examples/convnext_unet_v060.json examples/swin_stage_v060.json examples/mini_llama_v060.json; do
+          for f in examples/convnext_unet_v060.json examples/swin_stage_v060.json examples/mini_llama_v060.json examples/llama3_gqa_v070.json examples/diffusion_unet_v070.json examples/leaf_residual_v070.json; do
             ./build_macos/dansim --backend=cpu --json "$f" > /dev/null
             ./build_macos/dansim --backend=auto --json "$f" > /dev/null
           done
+          ./build_macos/dansim --backend=auto --dtype=bf16 --hardware=rtx_4090 --json examples/llama3_gqa_v070.json > /dev/null
+          ./build_macos/dansim --backend=auto --dtype=fp16 --json examples/fp16_overflow_v070.json | grep -q "FP16 Overflow Detected"
+          ./build_macos/dansim --diff --json --backend=auto examples/swin_block_broken.json examples/swin_block_healthy.json | grep -q "resolved_findings"
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
@@ -47,17 +50,20 @@ jobs:
 
       - name: Build Linux .deb and .tar.gz
         env:
-          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.6.0' }}
+          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.7.0' }}
         run: |
           VER="${DANSIM_VERSION#v}"
           chmod +x packaging/build_linux.sh
           DANSIM_VERSION="$VER" ./packaging/build_linux.sh
 
-      - name: Smoke-test v0.6.0 ops (Linux CPU)
+      - name: Smoke-test v0.6.0 & v0.7.0 ops (Linux CPU + Precision + Diff)
         run: |
-          for f in examples/convnext_unet_v060.json examples/swin_stage_v060.json examples/mini_llama_v060.json; do
+          for f in examples/convnext_unet_v060.json examples/swin_stage_v060.json examples/mini_llama_v060.json examples/llama3_gqa_v070.json examples/diffusion_unet_v070.json examples/leaf_residual_v070.json; do
             ./build_linux/dansim --backend=cpu --json "$f" > /dev/null
           done
+          ./build_linux/dansim --backend=cpu --dtype=bf16 --hardware=h100 --json examples/llama3_gqa_v070.json > /dev/null
+          ./build_linux/dansim --backend=cpu --dtype=fp16 --json examples/fp16_overflow_v070.json | grep -q "FP16 Overflow Detected"
+          ./build_linux/dansim --diff --json --backend=cpu examples/swin_block_broken.json examples/swin_block_healthy.json | grep -q "resolved_findings"
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
@@ -79,16 +85,21 @@ jobs:
           cmake -S . -B build_win -DCMAKE_BUILD_TYPE=Release -DDANSIM_ENABLE_MLX=OFF
           cmake --build build_win --config Release --parallel
 
-      - name: Smoke-test v0.6.0 ops (Windows CPU)
+      - name: Smoke-test v0.6.0 & v0.7.0 ops (Windows CPU + Precision + Diff)
         shell: cmd
         run: |
           build_win\Release\dansim.exe --backend=cpu --json examples\convnext_unet_v060.json > NUL
           build_win\Release\dansim.exe --backend=cpu --json examples\swin_stage_v060.json > NUL
           build_win\Release\dansim.exe --backend=cpu --json examples\mini_llama_v060.json > NUL
+          build_win\Release\dansim.exe --backend=cpu --dtype=bf16 --hardware=rtx_4090 --json examples\llama3_gqa_v070.json > NUL
+          build_win\Release\dansim.exe --backend=cpu --json examples\diffusion_unet_v070.json > NUL
+          build_win\Release\dansim.exe --backend=cpu --json examples\leaf_residual_v070.json > NUL
+          build_win\Release\dansim.exe --backend=cpu --dtype=fp16 --json examples\fp16_overflow_v070.json | findstr /C:"FP16 Overflow Detected" > NUL
+          build_win\Release\dansim.exe --diff --json --backend=cpu examples\swin_block_broken.json examples\swin_block_healthy.json | findstr /C:"resolved_findings" > NUL
 
       - name: Build Windows Installer (Inno Setup)
         env:
-          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.6.0' }}
+          DANSIM_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.7.0' }}
         shell: cmd
         run: |
           set VER=%DANSIM_VERSION:v=%

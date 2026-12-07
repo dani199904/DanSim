@@ -1,0 +1,80 @@
+{
+  "model_name": "LeafResidualBlock",
+  "input_shape": [
+    1,
+    32,
+    64
+  ],
+  "dtype": "fp32",
+  "hardware_preset": "rtx_4090",
+  "nodes": [
+    {
+      "id": "norm1",
+      "op": "RMSNorm",
+      "inputs": [
+        "input"
+      ],
+      "params": {
+        "eps": 1e-06
+      }
+    },
+    {
+      "id": "attn",
+      "op": "WindowAttention",
+      "inputs": [
+        "norm1"
+      ],
+      "params": {
+        "num_heads": 4,
+        "num_kv_heads": 2,
+        "is_causal": 1,
+        "use_rope": 1,
+        "rope_theta": 500000.0
+      }
+    },
+    {
+      "id": "fuse_add_1",
+      "op": "Add",
+      "inputs": [
+        "attn",
+        "input"
+      ],
+      "params": {
+        "scale": 1.0
+      }
+    },
+    {
+      "id": "norm2",
+      "op": "RMSNorm",
+      "inputs": [
+        "fuse_add_1"
+      ],
+      "params": {
+        "eps": 1e-06
+      }
+    },
+    {
+      "id": "mlp",
+      "op": "SwiGLU",
+      "inputs": [
+        "norm2"
+      ],
+      "params": {
+        "hidden_features": 128,
+        "out_features": 64
+      }
+    },
+    {
+      "id": "fuse_add_2",
+      "op": "Add",
+      "inputs": [
+        "mlp",
+        "attn",
+        "input"
+      ],
+      "params": {
+        "scale": 1.0
+      }
+    }
+  ]
+}

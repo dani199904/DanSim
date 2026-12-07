@@ -1,9 +1,9 @@
 """
-DanSim Python Bridge (PyTorch -> DanSim C++/MLX Metal Engine)
+DanSim Python Bridge (PyTorch -> DanSim C++/MLX Metal / CUDA Engine)
 
-Supports ANY PyTorch nn.Module (including multi-branch CNNs, Fusion Gates,
-nn.TransformerEncoder, dynamic control flow, F.relu/F.gelu, flatten/transpose,
-and CLS token slicing) using a runtime autograd-lineage tracer.
+Supports ANY PyTorch nn.Module (CNNs, ConvNeXt, U-Nets, Diffusion, Swin,
+LLaMA/GQA LLMs, SE-Blocks, Multi-Branch Fusion, and residual streams)
+using a runtime autograd-lineage tracer.
 """
 
 import json
@@ -18,7 +18,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
-
 
 
 def detect_pytorch_hardware() -> Dict[str, str]:
@@ -110,6 +109,12 @@ def _is_leaf_for_dansim(mod: nn.Module) -> bool:
                 nn.LayerNorm,
                 nn.BatchNorm2d,
                 nn.BatchNorm1d,
+                nn.GroupNorm,
+                nn.MaxPool2d,
+                nn.AvgPool2d,
+                nn.AdaptiveAvgPool2d,
+                nn.Upsample,
+                nn.Embedding,
                 nn.Softmax,
                 nn.MultiheadAttention,
                 nn.TransformerEncoderLayer,
@@ -120,16 +125,17 @@ def _is_leaf_for_dansim(mod: nn.Module) -> bool:
         or _is_rope(mod)
         or _is_patch_merging(mod)
         or _is_cyclic_shift(mod)
-        or ("Attention" in mod.__class__.__name__ and len(list(mod.children())) <= 6)
+        or ("Attention" in mod.__class__.__name__ and len(list(mod.children())) <= 8)
     )
 
 
 def _find_upstream_nodes(
     tensor: torch.Tensor,
     grad_fn_to_node: Dict[Any, str],
-) -> Tuple[List[str], Optional[str], bool, bool]:
+    input_tensor: Optional[torch.Tensor] = None,
+) -> Tuple[List[str], Optional[str], bool, bool, bool]:
     if not isinstance(tensor, torch.Tensor) or tensor.grad_fn is None:
-        return ["input"], None, False, False
+        return ["input"], None, False, False, False
 
     found_nodes: List[str] = []
     seen_fns = set()
@@ -137,6 +143,7 @@ def _find_upstream_nodes(
     detected_act: Optional[str] = None
     has_div = False
     has_roll = False
+    has_mul = False
 
     while q:
         fn = q.popleft()
@@ -151,6 +158,13 @@ def _find_upstream_nodes(
             continue
 
         fn_name = type(fn).__name__
+        if "AccumulateGrad" in fn_name:
+            # Capture direct skip connection from the root input tensor (x = x + block(x))
+            if input_tensor is not None and getattr(fn, "variable", None) is input_tensor:
+                if "input" not in found_nodes:
+                    found_nodes.append("input")
+            continue
+
         if "ReluBackward" in fn_name and detected_act is None:
             detected_act = "ReLU"
         elif "GeluBackward" in fn_name and detected_act is None:
@@ -161,15 +175,19 @@ def _find_upstream_nodes(
             has_div = True
         if "RollBackward" in fn_name:
             has_roll = True
+        if "MulBackward" in fn_name:
+            has_mul = True
 
         for next_fn, _ in getattr(fn, "next_functions", ()):
             if next_fn is None:
                 continue
-            if "AccumulateGrad" in type(next_fn).__name__:
-                continue
             q.append(next_fn)
 
-    return (found_nodes if found_nodes else ["input"]), detected_act, has_div, has_roll
+    # Keep non-input branch first so Add residual_ratio = norm(main) / norm(skip)
+    if len(found_nodes) > 1 and "input" in found_nodes:
+        found_nodes = [u for u in found_nodes if u != "input"] + ["input"]
+
+    return (found_nodes if found_nodes else ["input"]), detected_act, has_div, has_roll, has_mul
 
 
 def export_to_json(
@@ -177,6 +195,8 @@ def export_to_json(
     input_shape: Tuple[int, ...],
     output_path: str,
     model_name: Optional[str] = None,
+    dtype: str = "fp32",
+    hardware_preset: str = "apple_m5_pro",
 ) -> Dict[str, Any]:
     model = model.cpu()
     model.eval()
@@ -207,6 +227,7 @@ def export_to_json(
     node_shapes: Dict[str, Tuple[int, ...]] = {"input": tuple(input_shape)}
     grad_fn_to_node: Dict[Any, str] = {}
     helper_counter = {"idx": 0}
+    input_ref: Dict[str, Optional[torch.Tensor]] = {"tensor": None}
 
     def next_helper(prefix: str) -> str:
         helper_counter["idx"] += 1
@@ -231,6 +252,110 @@ def export_to_json(
             return sid
         return src_id
 
+    def resolve_multi_input(
+        upstream: List[str],
+        in_shape: Tuple[int, ...],
+        has_div: bool,
+        has_mul: bool,
+    ) -> str:
+        if len(upstream) <= 1:
+            return upstream[0]
+
+        same_ndim = [u for u in upstream if len(node_shapes.get(u, ())) == len(in_shape)]
+
+        # Elementwise Multiplicative Gating (e.g. Squeeze-and-Excitation x * gate)
+        if has_mul and len(upstream) >= 2:
+            if len(in_shape) == 4:
+                spatial_4d = [u for u in upstream if len(node_shapes.get(u, ())) == 4 and node_shapes[u][1] == in_shape[1]]
+                gate_2d = [u for u in upstream if len(node_shapes.get(u, ())) == 2 and node_shapes[u][1] == in_shape[1]]
+                if spatial_4d and gate_2d:
+                    mid = next_helper("gate_mul")
+                    nodes_ir.append({"id": mid, "op": "Mul", "inputs": [spatial_4d[0], gate_2d[0]]})
+                    node_shapes[mid] = in_shape
+                    return mid
+                if len(spatial_4d) >= 2:
+                    mid = next_helper("gate_mul")
+                    nodes_ir.append({"id": mid, "op": "Mul", "inputs": spatial_4d[:2]})
+                    node_shapes[mid] = in_shape
+                    return mid
+            elif len(same_ndim) >= 2:
+                matching = [u for u in same_ndim if node_shapes[u][-1] == in_shape[-1]]
+                if len(matching) >= 2:
+                    mid = next_helper("gate_mul")
+                    nodes_ir.append({"id": mid, "op": "Mul", "inputs": matching[:2]})
+                    node_shapes[mid] = in_shape
+                    return mid
+
+        # Case A: 4D channel Concat vs residual Add
+        if len(in_shape) == 4 and len(same_ndim) >= 2:
+            ch_sum = sum(node_shapes[u][1] for u in same_ndim)
+            if ch_sum == in_shape[1]:
+                cid = next_helper("concat")
+                nodes_ir.append({"id": cid, "op": "Concat", "inputs": same_ndim, "params": {"axis": 1}})
+                node_shapes[cid] = in_shape
+                return cid
+
+            unit_ch = node_shapes[same_ndim[0]][1]
+            if unit_ch > 0 and in_shape[1] % unit_ch == 0 and in_shape[1] > unit_ch:
+                n_needed = in_shape[1] // unit_ch
+                picked = same_ndim[:n_needed]
+                cid = next_helper("concat")
+                nodes_ir.append({"id": cid, "op": "Concat", "inputs": picked, "params": {"axis": 1}})
+                node_shapes[cid] = in_shape
+                return cid
+
+            matching = [u for u in same_ndim if node_shapes[u][1] == in_shape[1]]
+            if len(matching) >= 2:
+                aid = next_helper("fuse_add")
+                nodes_ir.append({
+                    "id": aid, "op": "Add", "inputs": matching,
+                    "params": {"scale": float(1.0 / len(matching)) if has_div else 1.0},
+                })
+                node_shapes[aid] = in_shape
+                return aid
+            return same_ndim[0]
+
+        # Case B: 3D token stream fusion
+        if len(in_shape) == 3:
+            d_target = in_shape[-1]
+            compat_4d = [u for u in upstream if len(node_shapes.get(u, ())) == 4 and node_shapes[u][1] == d_target]
+            compat_3d = [u for u in upstream if len(node_shapes.get(u, ())) == 3 and node_shapes[u][-1] == d_target]
+            if len(compat_3d) >= 2:
+                aid = next_helper("fuse_add")
+                nodes_ir.append({
+                    "id": aid, "op": "Add", "inputs": compat_3d,
+                    "params": {"scale": float(1.0 / len(compat_3d)) if has_div else 1.0},
+                })
+                node_shapes[aid] = node_shapes[compat_3d[0]]
+                return aid
+            if len(compat_3d) == 1:
+                return compat_3d[0]
+            if len(compat_4d) >= 2:
+                aid = next_helper("fuse_add")
+                nodes_ir.append({
+                    "id": aid, "op": "Add", "inputs": compat_4d,
+                    "params": {"scale": float(1.0 / len(compat_4d)) if has_div else 1.0},
+                })
+                node_shapes[aid] = node_shapes[compat_4d[0]]
+                return aid
+            if len(compat_4d) == 1:
+                return compat_4d[0]
+            return upstream[0]
+
+        # Case C: 2D vector residual Add
+        if len(in_shape) == 2 and len(same_ndim) >= 2:
+            matching = [u for u in same_ndim if node_shapes[u][-1] == in_shape[-1]]
+            if len(matching) >= 2:
+                aid = next_helper("fuse_add")
+                nodes_ir.append({
+                    "id": aid, "op": "Add", "inputs": matching,
+                    "params": {"scale": float(1.0 / len(matching)) if has_div else 1.0},
+                })
+                node_shapes[aid] = in_shape
+                return aid
+
+        return same_ndim[0] if same_ndim else upstream[0]
+
     def make_hook(mod_name: str, mod: nn.Module):
         def hook(module, inp, out):
             in_tensor = inp[0] if isinstance(inp, tuple) and len(inp) > 0 else inp
@@ -238,66 +363,13 @@ def export_to_json(
             if not isinstance(in_tensor, torch.Tensor) or not isinstance(out_tensor, torch.Tensor):
                 return
 
-            upstream, func_act, has_div, has_roll = _find_upstream_nodes(in_tensor, grad_fn_to_node)
+            upstream, func_act, has_div, has_roll, has_mul = _find_upstream_nodes(
+                in_tensor, grad_fn_to_node, input_tensor=input_ref["tensor"]
+            )
             in_shape = tuple(in_tensor.shape)
             out_shape = tuple(out_tensor.shape)
 
-            # Resolve multi-input wiring (Concat vs Add vs 4D->3D Fusion)
-            if len(upstream) > 1:
-                same_ndim = [u for u in upstream if len(node_shapes.get(u, ())) == len(in_shape)]
-
-                # Case A: 4D channel Concat (e.g. FusionGate concatenating [base, spoof, real] -> 768 ch)
-                if len(in_shape) == 4 and len(same_ndim) >= 2:
-                    ch_sum = sum(node_shapes[u][1] for u in same_ndim)
-                    if ch_sum == in_shape[1]:
-                        cid = next_helper("concat")
-                        nodes_ir.append({"id": cid, "op": "Concat", "inputs": same_ndim, "params": {"axis": 1}})
-                        node_shapes[cid] = in_shape
-                        resolved_in = cid
-                    else:
-                        # Group sub-branches if total channels > target (e.g. 7 branches of 256 -> need 3x256=768)
-                        unit_ch = node_shapes[same_ndim[0]][1]
-                        if unit_ch > 0 and in_shape[1] % unit_ch == 0 and in_shape[1] > unit_ch:
-                            n_needed = in_shape[1] // unit_ch
-                            picked = same_ndim[:n_needed]
-                            cid = next_helper("concat")
-                            nodes_ir.append({"id": cid, "op": "Concat", "inputs": picked, "params": {"axis": 1}})
-                            node_shapes[cid] = in_shape
-                            resolved_in = cid
-                        else:
-                            matching = [u for u in same_ndim if node_shapes[u][1] == in_shape[1]]
-                            if len(matching) >= 2:
-                                aid = next_helper("fuse_add")
-                                nodes_ir.append({"id": aid, "op": "Add", "inputs": matching, "params": {"scale": float(1.0 / len(matching)) if has_div else 1.0}})
-                                node_shapes[aid] = in_shape
-                                resolved_in = aid
-                            else:
-                                resolved_in = same_ndim[0]
-                # Case B: 4D branches fusing into a 3D token stream (e.g. FusionGate -> flatten -> LayerNorm)
-                elif len(in_shape) == 3:
-                    d_target = in_shape[-1]
-                    compat_4d = [u for u in upstream if len(node_shapes.get(u, ())) == 4 and node_shapes[u][1] == d_target]
-                    compat_3d = [u for u in upstream if len(node_shapes.get(u, ())) == 3 and node_shapes[u][-1] == d_target]
-                    if len(compat_3d) >= 2:
-                        aid = next_helper("fuse_add")
-                        nodes_ir.append({"id": aid, "op": "Add", "inputs": compat_3d, "params": {"scale": float(1.0 / len(compat_3d)) if has_div else 1.0}})
-                        node_shapes[aid] = node_shapes[compat_3d[0]]
-                        resolved_in = aid
-                    elif len(compat_3d) == 1:
-                        resolved_in = compat_3d[0]
-                    elif len(compat_4d) >= 2:
-                        aid = next_helper("fuse_add")
-                        nodes_ir.append({"id": aid, "op": "Add", "inputs": compat_4d, "params": {"scale": float(1.0 / len(compat_4d)) if has_div else 1.0}})
-                        node_shapes[aid] = node_shapes[compat_4d[0]]
-                        resolved_in = aid
-                    elif len(compat_4d) == 1:
-                        resolved_in = compat_4d[0]
-                    else:
-                        resolved_in = upstream[0]
-                else:
-                    resolved_in = same_ndim[0] if same_ndim else upstream[0]
-            else:
-                resolved_in = upstream[0]
+            resolved_in = resolve_multi_input(upstream, in_shape, has_div, has_mul)
 
             if func_act in ("ReLU", "GELU", "SiLU"):
                 act_id = next_helper(func_act.lower())
@@ -311,7 +383,8 @@ def export_to_json(
                 node_shapes[rid] = node_shapes.get(resolved_in, in_shape)
                 resolved_in = rid
 
-            resolved_in = ensure_shape_compat(resolved_in, len(in_shape))
+            if not isinstance(module, nn.Embedding):
+                resolved_in = ensure_shape_compat(resolved_in, len(in_shape))
             nid = _sanitize_id(mod_name)
 
             if isinstance(module, nn.TransformerEncoderLayer):
@@ -408,6 +481,43 @@ def export_to_json(
                         "output_padding": int(op), "groups": int(module.groups), "dilation": int(d),
                     },
                 }
+            elif isinstance(module, nn.GroupNorm):
+                ir_node = {
+                    "id": nid, "op": "GroupNorm", "inputs": [resolved_in],
+                    "params": {"num_groups": int(module.num_groups), "eps": float(module.eps)},
+                }
+            elif isinstance(module, (nn.MaxPool2d, nn.AvgPool2d)):
+                k = module.kernel_size[0] if isinstance(module.kernel_size, tuple) else module.kernel_size
+                s = module.stride[0] if isinstance(module.stride, tuple) else module.stride
+                p = module.padding[0] if isinstance(module.padding, tuple) else module.padding
+                ir_node = {
+                    "id": nid,
+                    "op": "MaxPool2D" if isinstance(module, nn.MaxPool2d) else "AvgPool2D",
+                    "inputs": [resolved_in],
+                    "params": {"kernel_size": int(k), "stride": int(s), "padding": int(p)},
+                }
+            elif isinstance(module, nn.AdaptiveAvgPool2d):
+                ir_node = {"id": nid, "op": "GlobalAvgPool", "inputs": [resolved_in]}
+                out_shape = (in_shape[0], in_shape[1]) if len(in_shape) == 4 else out_shape
+            elif isinstance(module, nn.Upsample):
+                sf = module.scale_factor
+                if isinstance(sf, (tuple, list)):
+                    sf = sf[0]
+                up_params: Dict[str, Any] = {"mode": str(module.mode)}
+                if sf is not None:
+                    up_params["scale_factor"] = float(sf)
+                if len(out_shape) == 4:
+                    up_params["out_h"] = int(out_shape[2])
+                    up_params["out_w"] = int(out_shape[3])
+                ir_node = {"id": nid, "op": "Upsample", "inputs": [resolved_in], "params": up_params}
+            elif isinstance(module, nn.Embedding):
+                ir_node = {
+                    "id": nid, "op": "Embedding", "inputs": [resolved_in],
+                    "params": {
+                        "num_embeddings": int(module.num_embeddings),
+                        "embedding_dim": int(module.embedding_dim),
+                    },
+                }
             elif _is_patch_merging(module):
                 params: Dict[str, Any] = {}
                 if len(in_shape) == 3:
@@ -472,6 +582,11 @@ def export_to_json(
             elif isinstance(module, nn.MultiheadAttention) or "Attention" in module.__class__.__name__:
                 nhead = int(getattr(module, "num_heads", 4))
                 params = {"num_heads": nhead}
+                nkv = getattr(module, "num_kv_heads", getattr(module, "num_key_value_heads", None))
+                if nkv is not None:
+                    params["num_kv_heads"] = int(nkv)
+                if bool(getattr(module, "is_causal", getattr(module, "causal", False))):
+                    params["is_causal"] = 1
                 if hasattr(module, "attn_scale"):
                     params["attn_scale"] = float(module.attn_scale)
                 ws = getattr(module, "window_size", None)
@@ -497,17 +612,39 @@ def export_to_json(
 
         return hook
 
+    first_emb = next((m for _, m in leaf_modules if isinstance(m, nn.Embedding)), None)
     handles = [mod.register_forward_hook(make_hook(mname, mod)) for mname, mod in leaf_modules]
+    final_out = None
     try:
-        dummy_x = torch.randn(*input_shape, requires_grad=True)
-        _ = model(dummy_x)
+        if first_emb is not None and len(input_shape) <= 2:
+            dummy_x = torch.randint(0, max(1, int(first_emb.num_embeddings)), input_shape, dtype=torch.long)
+            input_ref["tensor"] = None
+        else:
+            dummy_x = torch.randn(*input_shape, requires_grad=True)
+            input_ref["tensor"] = dummy_x
+        final_out = model(dummy_x)
     finally:
         for h in handles:
             h.remove()
 
+    # Capture trailing Add/Mul/Activation after the final module (e.g. `return x + mlp(x)`)
+    out_t = final_out[0] if isinstance(final_out, tuple) and len(final_out) > 0 else final_out
+    if isinstance(out_t, torch.Tensor) and out_t.grad_fn is not None and out_t.grad_fn not in grad_fn_to_node:
+        up, f_act, f_div, _, f_mul = _find_upstream_nodes(
+            out_t, grad_fn_to_node, input_tensor=input_ref["tensor"]
+        )
+        out_sh = tuple(out_t.shape)
+        res_tail = resolve_multi_input(up, out_sh, f_div, f_mul)
+        if f_act in ("ReLU", "GELU", "SiLU"):
+            aid = next_helper(f_act.lower())
+            nodes_ir.append({"id": aid, "op": f_act, "inputs": [res_tail]})
+            node_shapes[aid] = out_sh
+
     payload = {
         "model_name": name,
         "input_shape": list(input_shape),
+        "dtype": dtype,
+        "hardware_preset": hardware_preset,
         "nodes": nodes_ir,
     }
     with open(output_path, "w", encoding="utf-8") as f:
@@ -558,13 +695,18 @@ def analyze(
     input_shape: Tuple[int, ...],
     model_name: Optional[str] = None,
     binary_path: Optional[str] = None,
+    dtype: str = "fp32",
+    hardware: str = "apple_m5_pro",
 ) -> str:
     bin_path = _find_dansim_binary(binary_path)
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
         tmp_path = tmp.name
     try:
-        export_to_json(model, input_shape, tmp_path, model_name=model_name)
-        proc = subprocess.run([bin_path, tmp_path], capture_output=True, text=True, check=True)
+        export_to_json(model, input_shape, tmp_path, model_name=model_name, dtype=dtype, hardware_preset=hardware)
+        proc = subprocess.run(
+            [bin_path, f"--dtype={dtype}", f"--hardware={hardware}", tmp_path],
+            capture_output=True, text=True, check=True,
+        )
         print(proc.stdout)
         return proc.stdout
     finally:
@@ -577,14 +719,20 @@ def diff(
     modified_model: nn.Module,
     input_shape: Tuple[int, ...],
     binary_path: Optional[str] = None,
+    dtype: str = "fp32",
+    hardware: str = "apple_m5_pro",
 ) -> str:
     bin_path = _find_dansim_binary(binary_path)
-    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f1,          tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f2:
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f1, \
+         tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f2:
         p1, p2 = f1.name, f2.name
     try:
-        export_to_json(baseline_model, input_shape, p1, model_name=f"{baseline_model.__class__.__name__}_Base")
-        export_to_json(modified_model, input_shape, p2, model_name=f"{modified_model.__class__.__name__}_Mod")
-        proc = subprocess.run([bin_path, "--diff", p1, p2], capture_output=True, text=True, check=True)
+        export_to_json(baseline_model, input_shape, p1, model_name=f"{baseline_model.__class__.__name__}_Base", dtype=dtype, hardware_preset=hardware)
+        export_to_json(modified_model, input_shape, p2, model_name=f"{modified_model.__class__.__name__}_Mod", dtype=dtype, hardware_preset=hardware)
+        proc = subprocess.run(
+            [bin_path, "--diff", f"--dtype={dtype}", f"--hardware={hardware}", p1, p2],
+            capture_output=True, text=True, check=True,
+        )
         print(proc.stdout)
         return proc.stdout
     finally:
@@ -604,6 +752,8 @@ if __name__ == "__main__":
     parser.add_argument("--input-shape", type=str, default="1,3,224,224", help="Comma-separated input shape")
     parser.add_argument("--model-class", type=str, default="", help="Optional nn.Module class name")
     parser.add_argument("--out-json", type=str, default="", help="Output path for DanSim IR JSON")
+    parser.add_argument("--dtype", type=str, default="fp32", help="Precision dtype: fp32|fp16|bf16")
+    parser.add_argument("--hardware", type=str, default="apple_m5_pro", help="Hardware roofline preset")
     args = parser.parse_args()
 
     if args.probe:
@@ -625,7 +775,10 @@ if __name__ == "__main__":
             if not dims:
                 raise ValueError("Input shape cannot be empty.")
             model, cls_name = load_model_from_python_code(py_code, model_class=args.model_class)
-            ir_payload = export_to_json(model, dims, args.out_json, model_name=cls_name)
+            ir_payload = export_to_json(
+                model, dims, args.out_json, model_name=cls_name,
+                dtype=args.dtype, hardware_preset=args.hardware,
+            )
             hw = detect_pytorch_hardware()
             print(json.dumps({
                 "ok": True,

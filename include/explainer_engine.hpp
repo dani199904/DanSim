@@ -19,6 +19,7 @@ struct DiagnosticFinding {
 
 class ExplainerEngine {
 public:
+    static int compute_health_score(const std::vector<DiagnosticFinding>& findings);
     static std::vector<DiagnosticFinding> explain(const ComputeGraph& graph,
                                                   const SymbolicReport& sym,
                                                   const DiagnosticSummary& diag);
@@ -29,4 +30,8 @@ public:
                                const SymbolicReport& sym,
                                const DiagnosticSummary& diag,
                                const std::vector<DiagnosticFinding>& findings);
+    static std::string diff_to_json(const ComputeGraph& base_g, const SymbolicReport& base_s,
+                                    const DiagnosticSummary& base_d, const std::vector<DiagnosticFinding>& base_f,
+                                    const ComputeGraph& mod_g,  const SymbolicReport& mod_s,
+                                    const DiagnosticSummary& mod_d,  const std::vector<DiagnosticFinding>& mod_f);
 };

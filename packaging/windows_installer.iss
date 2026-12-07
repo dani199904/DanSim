@@ -1,7 +1,7 @@
 ; DanSim Studio Windows Installer Script (Inno Setup 6)
 #define MyAppName "DanSim Studio"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.6.0"
+  #define MyAppVersion "0.7.0"
 #endif
 #define MyAppPublisher "Danial Ahmed"
 #define MyAppURL "https://github.com"
